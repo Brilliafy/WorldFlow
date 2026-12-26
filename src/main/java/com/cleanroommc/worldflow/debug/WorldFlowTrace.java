@@ -117,7 +117,7 @@ public final class WorldFlowTrace {
         try {
             boolean cfgEnabled;
             try {
-                cfgEnabled = ModConfig.CONCURRENCY == null || ModConfig.CONCURRENCY.enableTraceLogging;
+                cfgEnabled = ModConfig.CONCURRENCY != null && ModConfig.CONCURRENCY.enableTraceLogging;
             } catch (Throwable t) {
                 cfgEnabled = true;
             }

@@ -114,11 +114,11 @@ public class ModConfig {
 
         @Config.Comment("Write comprehensive one-run diagnostics (trace.tsv, fingerprints.tsv, metrics.tsv, environment.txt with config/mod hashes) to logs/worldflow-trace-<timestamp>. Disable for pure throughput benchmark.")
         @Config.Name("Enable Trace Logging")
-        public boolean enableTraceLogging = true;
+        public boolean enableTraceLogging = false;
 
         @Config.Comment("Compute per-chunk SHA-256 fingerprints on publish into trace fingerprints.tsv.")
         @Config.Name("Trace Chunk Fingerprints")
-        public boolean traceChunkFingerprints = true;
+        public boolean traceChunkFingerprints = false;
 
         @Config.Comment("Deprecated (always false): unaudited generators use the dedicated WorldFlow-Serial-0 fallback thread without blocking parallel workers.")
         @Config.Name("Strict Mod Generator Order")

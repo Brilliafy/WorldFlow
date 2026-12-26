@@ -544,7 +544,7 @@ public class PublishManager {
             pubPlNs = System.nanoTime() - tPhase;
             this.nanosPlayer.addAndGet(pubPlNs);
             long totalPubNs = System.nanoTime() - pubStartNanos;
-            if (totalPubNs >= 50_000_000L) {
+            if (totalPubNs >= 50_000_000L && com.cleanroommc.worldflow.debug.WorldFlowTrace.isEnabled()) {
                 int entCount = 0;
                 java.util.HashMap<String, Integer> entHist = new java.util.HashMap<>();
                 if (chunk.getEntityLists() != null) {

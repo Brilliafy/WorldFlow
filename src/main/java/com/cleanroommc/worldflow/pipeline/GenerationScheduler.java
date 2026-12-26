@@ -3266,7 +3266,7 @@ public class GenerationScheduler {
             if (ModConfig.CONCURRENCY == null || ModConfig.CONCURRENCY.enableAsyncChunkSend) {
                 com.cleanroommc.worldflow.pipeline.net.AsyncChunkPacketBuilder.buildIfRequested(holder, world, proto.getChunk());
             }
-            if (lightNanos >= 50_000_000L) {
+            if (lightNanos >= 50_000_000L && com.cleanroommc.worldflow.debug.WorldFlowTrace.isEnabled()) {
                 WorldFlow.LOGGER.warn(String.format(java.util.Locale.ROOT,
                         "[WF-SLOW-LIGHT] dim=%d chunk=[%d, %d] light=%.1fms flush=%.1fms qWait=%.1fms complete=%b",
                         world.provider != null ? world.provider.getDimension() : 0, pos.x, pos.z,
@@ -3632,6 +3632,9 @@ public class GenerationScheduler {
     }
 
     private void logMetricsNow() {
+        if (!com.cleanroommc.worldflow.debug.WorldFlowTrace.isEnabled()) {
+            return;
+        }
         long now = System.currentTimeMillis();
         long totalPublished = PublishManager.INSTANCE.totalChunksPublished.get();
         long baseCount = this.totalBaseGenCount.get();
