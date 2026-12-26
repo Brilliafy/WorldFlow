@@ -41,7 +41,7 @@ public class CommandWorldFlow extends CommandBase {
 
     @Override
     public String getUsage(ICommandSender sender) {
-        return "/worldflow <noise|cascade|pregen|pipeline|dumpchunk|diffarea|bench|hashchunk|unloadarea|otgstats> ...";
+        return "/worldflow <noise|cascade|pregen|pipeline|dumpchunk|diffarea|bench|hashchunk|unloadarea|otgstats|probe> ...";
     }
 
     @Override
@@ -63,6 +63,8 @@ public class CommandWorldFlow extends CommandBase {
 
         String sub = args[0].toLowerCase(Locale.ROOT);
         String[] rest = Arrays.copyOfRange(args, 1, args.length);
+        com.cleanroommc.worldflow.debug.WorldFlowTrace.log("COMMAND", "sender", sender.getName(),
+                "args", Arrays.toString(args));
         switch (sub) {
             case "noise":
                 executeNoise(sender, rest);
@@ -97,8 +99,298 @@ public class CommandWorldFlow extends CommandBase {
             case "otgstats":
                 executeOtgStats(server, sender);
                 return;
+            case "probe":
+                executeProbe(server, sender, rest);
+                return;
             default:
                 sender.sendMessage(new TextComponentString(TextFormatting.RED + "Usage: " + getUsage(sender)));
+        }
+    }
+
+    private void executeProbe(MinecraftServer server, ICommandSender sender, String[] args) {
+        WorldServer ws = (WorldServer) sender.getEntityWorld();
+        if (ws == null && server.worlds.length > 0) ws = server.worlds[0];
+        if (ws == null) {
+            sender.sendMessage(new TextComponentString(TextFormatting.RED + "WorldServer not available."));
+            return;
+        }
+        final BlockPos origin = sender.getPosition();
+        final int pcx = origin.getX() >> 4;
+        final int pcz = origin.getZ() >> 4;
+        final int psec = Math.max(0, Math.min(15, origin.getY() >> 4));
+        final WorldServer fws = ws;
+        final int[] override = args.length >= 2 ? new int[] { parseIntSafe(args[0], pcx), parseIntSafe(args[1], pcz) } : null;
+
+        // Server summary for player's chunk + 5x5 grid around player.
+        final int targetY = args.length >= 3 ? Math.max(0, Math.min(255, parseIntSafe(args[2], origin.getY()))) : origin.getY();
+        sender.sendMessage(new TextComponentString(TextFormatting.GOLD + "=== [WF-PROBE] player=" + origin + " chunk=(" + pcx + "," + pcz + ") secY=" + psec + " ==="));
+        WorldFlow.LOGGER.info("[WF-PROBE] player={} chunk=({},{}) secY={}", origin, pcx, pcz, psec);
+
+        // Capture server-side 5x5 grid safely on the server thread before reading client + Actinium.
+        final Map<Long, String> srvGrid = new java.util.HashMap<>();
+        final int syGrid = targetY >> 4;
+        for (int dz = -2; dz <= 2; dz++) {
+            for (int dx = -2; dx <= 2; dx++) {
+                int gx = pcx + dx, gz = pcz + dz;
+                Chunk sc = fws.getChunkProvider().getLoadedChunk(gx, gz);
+                srvGrid.put(net.minecraft.util.math.ChunkPos.asLong(gx, gz),
+                        sc == null ? "-" : (sc.isLightPopulated() ? "S" : "s"));
+            }
+        }
+        final String srvOverride = override != null ? describeServerChunk(fws, override[0], override[1], syGrid) : null;
+        if (srvOverride != null) {
+            sender.sendMessage(new TextComponentString(srvOverride));
+            WorldFlow.LOGGER.info("[WF-PROBE] {}", srvOverride);
+        }
+
+        // Client + Actinium probe via reflection so dedicated server still compiles/loads cleanly.
+        try {
+            Class<?> mcClass = Class.forName("net.minecraft.client.Minecraft");
+            java.lang.reflect.Method getMc = findMethod(mcClass, "getMinecraft");
+            if (getMc == null) getMc = findMethod(mcClass, "func_71410_x");
+            if (getMc == null) throw new NoSuchMethodException("Minecraft.getMinecraft/func_71410_x");
+            Object mc = getMc.invoke(null);
+            if (mc == null) return;
+            Runnable task = () -> runClientProbe(mc, srvGrid, pcx, pcz, psec, targetY, override, srvOverride, sender);
+            java.lang.reflect.Method sched = findMethod(mcClass, "addScheduledTask", Runnable.class);
+            if (sched == null) sched = findMethod(mcClass, "func_152344_a", Runnable.class);
+            if (sched == null) throw new NoSuchMethodException("Minecraft.addScheduledTask/func_152344_a");
+            sched.invoke(mc, task);
+        } catch (Throwable t) {
+            String msg = "[WF-PROBE] client probe unavailable: " + t;
+            WorldFlow.LOGGER.warn(msg);
+            sender.sendMessage(new TextComponentString(TextFormatting.YELLOW + msg));
+        }
+    }
+
+    private static int parseIntSafe(String s, int def) {
+        try { return Integer.parseInt(s); } catch (NumberFormatException e) { return def; }
+    }
+
+    private static String describeServerChunk(WorldServer ws, int cx, int cz, int secY) {
+        Chunk c = ws.getChunkProvider().getLoadedChunk(cx, cz);
+        if (c == null) {
+            int dim = ws.provider != null ? ws.provider.getDimension() : 0;
+            long key = net.minecraft.util.math.ChunkPos.asLong(cx, cz);
+            boolean inf = com.cleanroommc.worldflow.pipeline.GenerationScheduler.getInstance().getInFlight(dim, key) != null;
+            boolean pend = com.cleanroommc.worldflow.pipeline.GenerationScheduler.getInstance().getPendingRequest(dim, key) != null;
+            return String.format(Locale.ROOT, "SRV(%d,%d): loaded=false inFlight=%s pending=%s", cx, cz, inf, pend);
+        }
+        net.minecraft.world.chunk.storage.ExtendedBlockStorage[] arr = c.getBlockStorageArray();
+        net.minecraft.world.chunk.storage.ExtendedBlockStorage ebs = (secY >= 0 && secY < arr.length) ? arr[secY] : null;
+        boolean ebsNull = (ebs == null || ebs == Chunk.NULL_BLOCK_STORAGE);
+        String genPath = (c instanceof com.cleanroommc.worldflow.pipeline.IWorldFlowChunk)
+                ? String.valueOf(((com.cleanroommc.worldflow.pipeline.IWorldFlowChunk) c).worldflow$getGenPath()) : "?";
+        boolean ticked = false;
+        try {
+            java.lang.reflect.Field tf = findField(c.getClass(), "ticked", "field_150815_m");
+            if (tf != null) { tf.setAccessible(true); ticked = tf.getBoolean(c); }
+        } catch (Throwable ignored) {}
+        return String.format(Locale.ROOT,
+                "SRV(%d,%d,y%d): loaded=true tp=%s lp=%s ticked=%s top=%d ebsNull=%s ebsEmpty=%s refCnt=%d path=%s te=%d",
+                cx, cz, secY, c.isTerrainPopulated(), c.isLightPopulated(), ticked, c.getTopFilledSegment(),
+                ebsNull, ebsNull ? true : ebs.isEmpty(), ebsNull ? -1 : readIntField(ebs, "blockRefCount", "field_76682_b"),
+                genPath, c.getTileEntityMap().size());
+    }
+
+    private static int readIntField(Object obj, String... names) {
+        try {
+            java.lang.reflect.Field f = findField(obj.getClass(), names);
+            if (f != null) { f.setAccessible(true); return f.getInt(obj); }
+        } catch (Throwable ignored) {}
+        return -2;
+    }
+
+    private static java.lang.reflect.Field findField(Class<?> cls, String... names) {
+        for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            for (String n : names) {
+                try { return c.getDeclaredField(n); } catch (NoSuchFieldException ignored) {}
+            }
+        }
+        return null;
+    }
+
+    private static java.lang.reflect.Method findMethod(Class<?> cls, String name, Class<?>... params) {
+        for (Class<?> c = cls; c != null && c != Object.class; c = c.getSuperclass()) {
+            try {
+                java.lang.reflect.Method m = c.getDeclaredMethod(name, params);
+                m.setAccessible(true);
+                return m;
+            } catch (NoSuchMethodException ignored) {}
+        }
+        return null;
+    }
+
+    private static void runClientProbe(Object mc, Map<Long, String> srvGrid, int pcx, int pcz, int psec, int targetY, int[] override, String srvOverride, ICommandSender sender) {
+        try {
+            java.lang.reflect.Field wf = findField(mc.getClass(), "world", "field_71441_e");
+            wf.setAccessible(true);
+            net.minecraft.world.World cw = (net.minecraft.world.World) wf.get(mc);
+            if (cw == null) {
+                WorldFlow.LOGGER.warn("[WF-PROBE] client world is null");
+                return;
+            }
+            java.lang.reflect.Field rf = findField(mc.getClass(), "objectMouseOver", "field_71476_x");
+            rf.setAccessible(true);
+            Object ray = rf.get(mc);
+            BlockPos hitPos = null;
+            if (ray != null) {
+                java.lang.reflect.Method gp = findMethod(ray.getClass(), "getBlockPos");
+                if (gp == null) gp = findMethod(ray.getClass(), "func_178782_a");
+                if (gp != null) hitPos = (BlockPos) gp.invoke(ray);
+            }
+            int cx = override != null ? override[0] : (hitPos != null ? hitPos.getX() >> 4 : pcx);
+            int cz = override != null ? override[1] : (hitPos != null ? hitPos.getZ() >> 4 : pcz);
+            int sy = override != null ? (targetY >> 4) : (hitPos != null ? Math.max(0, Math.min(15, hitPos.getY() >> 4)) : psec);
+
+            String srvLine = srvOverride != null ? srvOverride : ("SRV(" + cx + "," + cz + "): " + srvGrid.getOrDefault(net.minecraft.util.math.ChunkPos.asLong(cx, cz), "?"));
+            Chunk cc = cw.getChunkProvider().getLoadedChunk(cx, cz);
+            String cliLine;
+            if (cc == null) {
+                cliLine = String.format(Locale.ROOT, "CLI(%d,%d,y%d): loaded=false hit=%s", cx, cz, sy, hitPos);
+            } else {
+                net.minecraft.world.chunk.storage.ExtendedBlockStorage[] arr = cc.getBlockStorageArray();
+                net.minecraft.world.chunk.storage.ExtendedBlockStorage ebs = (sy >= 0 && sy < arr.length) ? arr[sy] : null;
+                boolean ebsNull = (ebs == null || ebs == Chunk.NULL_BLOCK_STORAGE);
+                String blk = hitPos != null ? String.valueOf(cw.getBlockState(hitPos)) : "none";
+                int sky = hitPos != null ? cw.getLightFor(net.minecraft.world.EnumSkyBlock.SKY, hitPos.up()) : -1;
+                int bl = hitPos != null ? cw.getLightFor(net.minecraft.world.EnumSkyBlock.BLOCK, hitPos.up()) : -1;
+                cliLine = String.format(Locale.ROOT,
+                        "CLI(%d,%d,y%d): loaded=true isEmpty=%s tp=%s lp=%s top=%d ebsNull=%s ebsEmpty=%s refCnt=%d sky=%d bl=%d hit=%s blk=%s",
+                        cx, cz, sy, cc.isEmpty(), cc.isTerrainPopulated(), cc.isLightPopulated(), cc.getTopFilledSegment(),
+                        ebsNull, ebsNull ? true : ebs.isEmpty(), ebsNull ? -1 : readIntField(ebs, "blockRefCount", "field_76682_b"),
+                        sky, bl, hitPos, blk);
+            }
+            String actLine = describeActiniumSection(cw, cx, sy, cz);
+            WorldFlow.LOGGER.info("[WF-PROBE] {}", srvLine);
+            WorldFlow.LOGGER.info("[WF-PROBE] {}", cliLine);
+            WorldFlow.LOGGER.info("[WF-PROBE] {}", actLine);
+            sender.sendMessage(new TextComponentString(TextFormatting.AQUA + srvLine));
+            sender.sendMessage(new TextComponentString(TextFormatting.GREEN + cliLine));
+            sender.sendMessage(new TextComponentString(TextFormatting.LIGHT_PURPLE + actLine));
+
+            // 5x5 grid around player at target secY (showing server/client/actinium status per chunk)
+            for (int dz = -2; dz <= 2; dz++) {
+                StringBuilder row = new StringBuilder();
+                row.append(String.format(Locale.ROOT, "GRID z=%4d:", pcz + dz));
+                for (int dx = -2; dx <= 2; dx++) {
+                    int gx = pcx + dx, gz = pcz + dz;
+                    row.append(" [").append(gx).append(",").append(gz).append("]=")
+                       .append(compactStatus(srvGrid, cw, gx, sy, gz));
+                }
+                WorldFlow.LOGGER.info("[WF-PROBE] {}", row);
+                sender.sendMessage(new TextComponentString(TextFormatting.GRAY + row.toString()));
+            }
+        } catch (Throwable t) {
+            WorldFlow.LOGGER.error("[WF-PROBE] client probe failed", t);
+            sender.sendMessage(new TextComponentString(TextFormatting.RED + "[WF-PROBE] err: " + t));
+        }
+    }
+
+    private static String compactStatus(Map<Long, String> srvGrid, net.minecraft.world.World cw, int cx, int sy, int cz) {
+        String s = srvGrid.getOrDefault(net.minecraft.util.math.ChunkPos.asLong(cx, cz), "?");
+        Chunk cc = cw.getChunkProvider().getLoadedChunk(cx, cz);
+        String c = cc == null ? "-" : (cc.isEmpty() ? "e" : "C");
+        String ebs = "-";
+        if (cc != null && sy >= 0 && sy < 16) {
+            net.minecraft.world.chunk.storage.ExtendedBlockStorage st = cc.getBlockStorageArray()[sy];
+            ebs = (st == null || st == Chunk.NULL_BLOCK_STORAGE) ? "0" : (st.isEmpty() ? "E" : "B");
+        }
+        String a = compactActinium(cw, cx, sy, cz);
+        return s + c + ebs + a;
+    }
+
+    private static Object getActiniumRsm() {
+        try {
+            Class<?> awr = Class.forName("com.dhj.actinium.render.terrain.ActiniumWorldRenderer");
+            Object inst = awr.getMethod("instanceNullable").invoke(null);
+            if (inst == null) return null;
+            return findMethod(inst.getClass(), "getRenderSectionManager").invoke(inst);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static Object getActiniumSection(Object rsm, int cx, int sy, int cz) {
+        try {
+            java.lang.reflect.Field f = findField(rsm.getClass(), "sectionByPosition");
+            f.setAccessible(true);
+            Object map = f.get(rsm);
+            Class<?> posUtil = Class.forName("dhj.embeddedt.embeddium.impl.util.PositionUtil");
+            long key = (Long) posUtil.getMethod("packSection", int.class, int.class, int.class).invoke(null, cx, sy, cz);
+            return map.getClass().getMethod("get", long.class).invoke(map, key);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static String compactActinium(net.minecraft.world.World cw, int cx, int sy, int cz) {
+        try {
+            Object rsm = getActiniumRsm();
+            if (rsm == null) return "?";
+            Object sec = getActiniumSection(rsm, cx, sy, cz);
+            if (sec == null) return "N";
+            boolean built = (Boolean) findMethod(sec.getClass(), "isBuilt").invoke(sec);
+            int vf = (Integer) findMethod(sec.getClass(), "getVisualsServiceFlags").invoke(sec);
+            boolean vis = (Boolean) findMethod(rsm.getClass(), "isSectionVisible", int.class, int.class, int.class).invoke(rsm, cx, sy, cz);
+            Object pend = findMethod(sec.getClass(), "getPendingUpdate").invoke(sec);
+            return (built ? (vf != 0 ? "G" : "0") : "u") + (vis ? "V" : "h") + (pend != null ? "P" : "");
+        } catch (Throwable t) {
+            return "!";
+        }
+    }
+
+    private static String describeActiniumSection(net.minecraft.world.World cw, int cx, int sy, int cz) {
+        try {
+            Object rsm = getActiniumRsm();
+            if (rsm == null) return "ACT: rsm=null";
+            int total = (Integer) findMethod(rsm.getClass(), "getTotalSections").invoke(rsm);
+            int visCnt = (Integer) findMethod(rsm.getClass(), "getVisibleChunkCount").invoke(rsm);
+            Class<?> holderCls = Class.forName("dhj.embeddedt.embeddium.impl.render.chunk.map.ChunkTrackerHolder");
+            Object tracker = holderCls.getMethod("get", Object.class).invoke(null, cw);
+            boolean inStatus = false, inReady = false;
+            try {
+                Class<?> posUtil = Class.forName("dhj.embeddedt.embeddium.impl.util.PositionUtil");
+                long ckey = (Long) posUtil.getMethod("packChunk", int.class, int.class).invoke(null, cx, cz);
+                java.lang.reflect.Field sf = findField(tracker.getClass(), "chunkStatus");
+                sf.setAccessible(true);
+                Object smap = sf.get(tracker);
+                inStatus = (Boolean) smap.getClass().getMethod("containsKey", long.class).invoke(smap, ckey);
+                java.lang.reflect.Field rf = findField(tracker.getClass(), "chunkReady");
+                rf.setAccessible(true);
+                Object rset = rf.get(tracker);
+                inReady = (Boolean) rset.getClass().getMethod("contains", long.class).invoke(rset, ckey);
+            } catch (Throwable ignored) {}
+            Object sec = getActiniumSection(rsm, cx, sy, cz);
+            boolean isVisEmpty = (Boolean) findMethod(rsm.getClass(), "isSectionVisuallyEmpty", int.class, int.class, int.class).invoke(rsm, cx, sy, cz);
+            boolean isVis = (Boolean) findMethod(rsm.getClass(), "isSectionVisible", int.class, int.class, int.class).invoke(rsm, cx, sy, cz);
+            if (sec == null) {
+                return String.format(Locale.ROOT,
+                        "ACT(%d,%d,y%d): sec=NULL tracker(status=%s,ready=%s) isVisEmpty=%s isVis=%s tot=%d vis=%d",
+                        cx, cz, sy, inStatus, inReady, isVisEmpty, isVis, total, visCnt);
+            }
+            boolean built = (Boolean) findMethod(sec.getClass(), "isBuilt").invoke(sec);
+            int vf = (Integer) findMethod(sec.getClass(), "getVisualsServiceFlags").invoke(sec);
+            long vd = (Long) findMethod(sec.getClass(), "getVisibilityData").invoke(sec);
+            Object pend = findMethod(sec.getClass(), "getPendingUpdate").invoke(sec);
+            Object tok = findMethod(sec.getClass(), "getBuildCancellationToken").invoke(sec);
+            int lbf = (Integer) findMethod(sec.getClass(), "getLastBuiltFrame").invoke(sec);
+            int lsf = (Integer) findMethod(sec.getClass(), "getLastSubmittedFrame").invoke(sec);
+            Object ctx = findMethod(sec.getClass(), "getBuiltContext").invoke(sec);
+            String occ = "null";
+            if (ctx != null) {
+                java.lang.reflect.Field of = findField(ctx.getClass(), "occluderBoxes");
+                if (of != null) {
+                    of.setAccessible(true);
+                    int[] arr = (int[]) of.get(ctx);
+                    occ = arr == null ? "none" : ("len=" + arr.length);
+                }
+            }
+            return String.format(Locale.ROOT,
+                    "ACT(%d,%d,y%d): tracker(status=%s,ready=%s) built=%s visFlags=0x%x visData=0x%x pend=%s inFlight=%s lbf=%d lsf=%d occ=%s isVisEmpty=%s isVis=%s tot=%d vis=%d",
+                    cx, cz, sy, inStatus, inReady, built, vf, vd, pend, tok != null, lbf, lsf, occ, isVisEmpty, isVis, total, visCnt);
+        } catch (Throwable t) {
+            return "ACT err: " + t;
         }
     }
 
@@ -697,7 +989,7 @@ public class CommandWorldFlow extends CommandBase {
     @Override
     public List<String> getTabCompletions(MinecraftServer server, ICommandSender sender, String[] args, @Nullable BlockPos targetPos) {
         if (args.length == 1) {
-            return getListOfStringsMatchingLastWord(args, "noise", "cascade", "pregen", "pipeline", "dumpchunk", "diffarea", "bench");
+            return getListOfStringsMatchingLastWord(args, "noise", "cascade", "pregen", "pipeline", "dumpchunk", "diffarea", "bench", "probe", "otgstats");
         }
         if (args.length == 2 && "cascade".equalsIgnoreCase(args[0])) {
             return getListOfStringsMatchingLastWord(args, "status", "info", "flush", "clear", "toggle", "reload");

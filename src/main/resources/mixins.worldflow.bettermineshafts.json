@@ -1,0 +1,14 @@
+{
+  "package": "com.cleanroommc.worldflow.mixin.bettermineshafts",
+  "required": false,
+  "refmap": "mixins.worldflow.refmap.json",
+  "target": "@env(DEFAULT)",
+  "minVersion": "0.8.5",
+  "compatibilityLevel": "JAVA_8",
+  "mixins": [
+    "MapGenBetterMineshaftMixin",
+    "MineshaftPieceMixin"
+  ],
+  "server": [],
+  "client": []
+}

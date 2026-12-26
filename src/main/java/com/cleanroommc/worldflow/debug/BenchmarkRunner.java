@@ -118,9 +118,10 @@ public class BenchmarkRunner {
                                 if (entry.future.isDone()) {
                                     continue;
                                 }
+                                int dim = world.provider != null ? world.provider.getDimension() : 0;
                                 long key = net.minecraft.util.math.ChunkPos.asLong(entry.x, entry.z);
-                                if (GenerationScheduler.getInstance().getInFlight(key) != null
-                                        || GenerationScheduler.getInstance().getPendingRequest(key) != null) {
+                                if (GenerationScheduler.getInstance().getInFlight(dim, key) != null
+                                        || GenerationScheduler.getInstance().getPendingRequest(dim, key) != null) {
                                     continue;
                                 }
                                 try {
@@ -154,8 +155,9 @@ public class BenchmarkRunner {
                                 ));
                                 for (BenchChunkEntry entry : entries) {
                                     if (!entry.future.isDone()) {
+                                        int dim = world.provider != null ? world.provider.getDimension() : 0;
                                         long key = net.minecraft.util.math.ChunkPos.asLong(entry.x, entry.z);
-                                        StatusHolder holder = GenerationScheduler.getInstance().getInFlight(key);
+                                        StatusHolder holder = GenerationScheduler.getInstance().getInFlight(dim, key);
                                         if (holder != null) {
                                             boolean ownDone = holder.isOwnDecorationDone();
                                             int pendingWriters = holder.getPendingWriters();
@@ -185,7 +187,7 @@ public class BenchmarkRunner {
                                                 entry.future.complete(loaded);
                                             }
                                         }
-                                        GenerationScheduler.getInstance().notifyNeighboursOfCompletion(entry.x, entry.z);
+                                        GenerationScheduler.getInstance().notifyNeighboursOfCompletion(world, entry.x, entry.z);
                                     }
                                 }
                                 stallStartTimeMs = now;
@@ -205,8 +207,9 @@ public class BenchmarkRunner {
                             ));
                             for (BenchChunkEntry entry : entries) {
                                 if (!entry.future.isDone()) {
+                                    int dim = world.provider != null ? world.provider.getDimension() : 0;
                                     long key = net.minecraft.util.math.ChunkPos.asLong(entry.x, entry.z);
-                                    StatusHolder holder = GenerationScheduler.getInstance().getInFlight(key);
+                                    StatusHolder holder = GenerationScheduler.getInstance().getInFlight(dim, key);
                                     if (holder != null) {
                                         boolean ownDone = holder.isOwnDecorationDone();
                                         int pendingWriters = holder.getPendingWriters();
@@ -262,21 +265,11 @@ public class BenchmarkRunner {
                         targetCoords.add(new ChunkPos(x, z));
                     }
                 }
-                GenerationScheduler.getInstance().registerBatchTargets(targetCoords);
+                GenerationScheduler.getInstance().registerBatchTargets(world, targetCoords);
 
-                final boolean prefetch = com.cleanroommc.worldflow.pipeline.otg.BiomePrefetcher.isEnabled();
-                if (prefetch) {
-                    com.cleanroommc.worldflow.pipeline.otg.BiomePrefetcher.start(world);
-                }
                 int dispatchIndex = 0;
                 long lastLogMs = System.currentTimeMillis();
                 for (BenchChunkEntry entry : targets) {
-                    if (prefetch && (dispatchIndex & 31) == 0) {
-                        int aheadTo = Math.min(targets.size(), dispatchIndex + 96);
-                        for (int ahead = dispatchIndex; ahead < aheadTo; ahead++) {
-                            com.cleanroommc.worldflow.pipeline.otg.BiomePrefetcher.submit(targetCoords.get(ahead));
-                        }
-                    }
                     dispatchIndex++;
                     if (finished.get() || !RUNNING.get()) {
                         break;
@@ -352,8 +345,7 @@ public class BenchmarkRunner {
             } finally {
                 finished.set(true);
                 RUNNING.set(false);
-                com.cleanroommc.worldflow.pipeline.otg.BiomePrefetcher.stop();
-                // Hand control back to the autoscaler now that the deterministic run is over.
+// Hand control back to the autoscaler now that the deterministic run is over.
                 GenerationWorkerPool.getInstance().enableAutoscale();
             }
         }, "WorldFlow-Benchmark");

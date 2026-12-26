@@ -29,9 +29,9 @@ public class ModConfig {
 
         @Config.Comment("Master toggle for parallel chunk generation pipeline.")
         @Config.Name("Enable Parallel Generation")
-        public boolean enableParallelGeneration = false;
+        public boolean enableParallelGeneration = true;
 
-        @Config.Comment("Number of parallel worker threads for chunk generation (0 = auto: CPU cores - 1).")
+        @Config.Comment("Number of parallel worker threads for chunk generation (0 = auto: effective CPU quota during idle/bench, CPU-1 when players online).")
         @Config.RangeInt(min = 0, max = 256)
         @Config.Name("Parallel Worker Threads")
         public int parallelWorkerThreads = 0;
@@ -53,14 +53,14 @@ public class ModConfig {
         @Config.Name("Skip Publish Lighting")
         public boolean skipPublishLighting = false;
 
-        @Config.Comment("Fire Forge PopulateChunkEvent.Post / ChunkEvent.Load for pipeline chunks. Disable only for measurement.")
+        @Config.Comment("Legacy compatibility flag (PopulateChunkEvent.Pre/Post are now fired by generator.populate at stock point; ChunkEvent.Load fires once from Chunk.onLoad).")
         @Config.Name("Fire Chunk Events On Publish")
         public boolean fireChunkEventsOnPublish = true;
 
         @Config.Comment("Warm OTG biome arrays a batch ahead of the wavefront on two low-priority threads. " +
                 "Bit-identical (same code path); measurably shortens feature-stage biome waits.")
         @Config.Name("Enable Biome Prefetcher")
-        public boolean enableBiomePrefetcher = true;
+        public boolean enableBiomePrefetcher = false;
 
         @Config.Comment("Enable concurrent OTG/Dregora terrain generation via per-worker ChunkProviderOTG.")
         @Config.Name("Enable Concurrent OTG Terrain")
@@ -95,6 +95,51 @@ public class ModConfig {
                 "Safety-first default: unknown mods may keep shared maps or global RNG state.")
         @Config.Name("Serialize Unknown Generators")
         public boolean serializeUnknownGenerators = true;
+
+        @Config.Comment("Enable runtime WF-ASSERT-* invariant assertions (or pass -Dworldflow.assertions=true). Use for verification/stress runs; disable for max throughput.")
+        @Config.Name("Enable Runtime Assertions")
+        public boolean enableRuntimeAssertions = false;
+
+        @Config.Comment("Deprecated (always false): stock OTG 9.7 is unsupported. WorldFlow requires OTG-Flow and runs DETERMINISTIC_PARALLEL.")
+        @Config.Name("Strict Stock OTG Identity")
+        public boolean strictStockOtgIdentity = false;
+
+        @Config.Comment("Seed World.rand and mod Math.random() shims deterministically from (worldSeed, cx, cz) on each worker during FEATURES.")
+        @Config.Name("Deterministic Coordinate RNG")
+        public boolean strictWorldRandStream = true;
+
+        @Config.Comment("Deprecated (always false): replaced by non-blocking AsyncRegionLock spatial scheduling across 4..256 cores.")
+        @Config.Name("Strict Global Feature Order")
+        public boolean strictGlobalFeatureOrder = false;
+
+        @Config.Comment("Write comprehensive one-run diagnostics (trace.tsv, fingerprints.tsv, metrics.tsv, environment.txt with config/mod hashes) to logs/worldflow-trace-<timestamp>. Disable for pure throughput benchmark.")
+        @Config.Name("Enable Trace Logging")
+        public boolean enableTraceLogging = true;
+
+        @Config.Comment("Compute per-chunk SHA-256 fingerprints on publish into trace fingerprints.tsv.")
+        @Config.Name("Trace Chunk Fingerprints")
+        public boolean traceChunkFingerprints = true;
+
+        @Config.Comment("Deprecated (always false): unaudited generators use the dedicated WorldFlow-Serial-0 fallback thread without blocking parallel workers.")
+        @Config.Name("Strict Mod Generator Order")
+        public boolean strictModGeneratorOrder = false;
+
+        @Config.Comment("Enable non-blocking AsyncRegionLock spatial scheduling (C2ME/Moonrise style). Zero global locks, scales across 4..256+ cores.")
+        @Config.Name("Enable Async Region Locking")
+        public boolean enableRegionLocking = true;
+
+        @Config.Comment("Spatial lock radius in chunks during FEATURES+LIGHT (1 = 3x3 for max parallelism; 2 = 5x5 for atomic giant-overhang lighting).")
+        @Config.Name("Feature/Light Lock Radius")
+        @Config.RangeInt(min = 1, max = 2)
+        public int lightLockRadius = 1;
+
+        @Config.Comment("Decouple LIGHT from FEATURES so neighboring FEATURES workers proceed immediately once block writes finish.")
+        @Config.Name("Decouple Light Stage")
+        public boolean decoupleLightStage = true;
+
+        @Config.Comment("Pre-encode vanilla-wire-compatible SPacketChunkData on worker threads after LIGHT finishes to eliminate main-thread send stalls.")
+        @Config.Name("Enable Async Chunk Send")
+        public boolean enableAsyncChunkSend = true;
     }
 
     public static class Noise {

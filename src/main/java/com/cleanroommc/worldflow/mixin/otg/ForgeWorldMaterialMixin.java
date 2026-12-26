@@ -72,7 +72,11 @@ public abstract class ForgeWorldMaterialMixin {
         if (chunkBeingPopulated != null) {
             return WORLD_FLOW_AIR;
         }
-        net.minecraft.world.chunk.Chunk chunk = self.getWorld().getChunkProvider().getLoadedChunk(x >> 4, z >> 4);
+        boolean mainThread = self.getWorld().getMinecraftServer() != null
+                && self.getWorld().getMinecraftServer().isCallingFromMinecraftThread();
+        net.minecraft.world.chunk.Chunk chunk = mainThread
+                ? self.getWorld().getChunkProvider().getLoadedChunk(x >> 4, z >> 4)
+                : com.cleanroommc.worldflow.pipeline.isolation.PublishedChunkMirror.get(self.getWorld(), x >> 4, z >> 4);
         if (chunk == null) {
             return self.getChunkGenerator().getMaterialInUnloadedChunk(x, y, z);
         }

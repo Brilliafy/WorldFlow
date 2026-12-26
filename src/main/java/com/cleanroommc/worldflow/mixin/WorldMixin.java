@@ -157,6 +157,39 @@ public abstract class WorldMixin {
         }
     }
 
+    /**
+     * All 6 public World.isAreaLoaded overloads funnel through this private helper.
+     * Answering from the worker's 3x3 stencil unblocks Alfheim's initChunkLighting,
+     * vanilla/mod structure placement, and tree/decorator checks off-thread.
+     */
+    @Inject(method = "isAreaLoaded(IIIIIIZ)Z",
+            at = @At("HEAD"),
+            cancellable = true)
+    private void worldflow$onIsAreaLoaded(int xStart, int yStart, int zStart, int xEnd, int yEnd, int zEnd,
+                                          boolean allowEmpty, CallbackInfoReturnable<Boolean> cir) {
+        if (this.isRemote || !ThreadLocalWorldView.isGenerating()) {
+            return;
+        }
+        if (yEnd < 0 || yStart >= 256) {
+            cir.setReturnValue(false);
+            return;
+        }
+        World world = (World) (Object) this;
+        int cxStart = xStart >> 4;
+        int czStart = zStart >> 4;
+        int cxEnd = xEnd >> 4;
+        int czEnd = zEnd >> 4;
+        for (int cx = cxStart; cx <= cxEnd; cx++) {
+            for (int cz = czStart; cz <= czEnd; cz++) {
+                if (!ThreadLocalWorldView.isChunkLoadedFast(world, cx, cz)) {
+                    cir.setReturnValue(false);
+                    return;
+                }
+            }
+        }
+        cir.setReturnValue(true);
+    }
+
     @Inject(method = "getTileEntity(Lnet/minecraft/util/math/BlockPos;)Lnet/minecraft/tileentity/TileEntity;",
             at = @At("HEAD"),
             cancellable = true)
@@ -172,11 +205,10 @@ public abstract class WorldMixin {
         }
     }
 
-    @Inject(method = "addTileEntity(Lnet/minecraft/tileentity/TileEntity;)V",
+    @Inject(method = "addTileEntity(Lnet/minecraft/tileentity/TileEntity;)Z",
             at = @At("HEAD"),
-            cancellable = true,
-            remap = false)
-    private void worldflow$guardWorldAddTileEntity(TileEntity tileEntity, org.spongepowered.asm.mixin.injection.callback.CallbackInfo ci) {
+            cancellable = true)
+    private void worldflow$guardWorldAddTileEntity(TileEntity tileEntity, CallbackInfoReturnable<Boolean> cir) {
         if (tileEntity == null || this.isRemote) {
             return;
         }
@@ -190,7 +222,7 @@ public abstract class WorldMixin {
                 && !state.getBlock().hasTileEntity(state)) {
             WorldFlow.LOGGER.debug("[WorldFlow] Blocked world TE {} at {} on unsupported block {}",
                     tileEntity.getClass().getName(), pos, state.getBlock().getRegistryName());
-            ci.cancel();
+            cir.setReturnValue(false);
         }
     }
 
@@ -245,26 +277,52 @@ public abstract class WorldMixin {
             at = @At("HEAD"),
             cancellable = true)
     private void worldflow$onSpawnEntity(Entity entityIn, CallbackInfoReturnable<Boolean> cir) {
-        if (!ThreadLocalWorldView.isGenerating()) {
-            return;
-        }
         if (entityIn == null) {
-            cir.setReturnValue(false);
+            if (ThreadLocalWorldView.isGenerating()) cir.setReturnValue(false);
             return;
         }
         if (!this.isRemote && entityIn instanceof EntityFallingBlock) {
-            EntityFallingBlock falling = (EntityFallingBlock) entityIn;
-            IBlockState state = falling.getBlock();
-            if (state != null) {
-                BlockPos pos = falling.getOrigin() != null ? falling.getOrigin() : new BlockPos(falling.posX, falling.posY, falling.posZ);
-                ThreadLocalWorldView.setBlockState((World) (Object) this, pos, state, 3);
+            boolean instant = ThreadLocalWorldView.isGenerating()
+                    || com.cleanroommc.worldflow.pipeline.otg.OTGCompatBridge.isFallInstantlyActive();
+            if (instant) {
+                this.worldflow$simulateInstantFall((World) (Object) this, (EntityFallingBlock) entityIn);
+                cir.setReturnValue(false);
+                return;
             }
-            cir.setReturnValue(false);
-            return;
         }
         if (!this.isRemote && (Object) this instanceof WorldServer) {
-            CascadeBlockBuffer.INSTANCE.stageEntity((WorldServer) (Object) this, entityIn);
-            cir.setReturnValue(true);
+            WorldServer worldServer = (WorldServer) (Object) this;
+            if (ThreadLocalWorldView.isGenerating()
+                    || (worldServer.getMinecraftServer() != null && !worldServer.getMinecraftServer().isCallingFromMinecraftThread())) {
+                CascadeBlockBuffer.INSTANCE.stageEntity(worldServer, entityIn);
+                cir.setReturnValue(true);
+            }
+        }
+    }
+
+    /** Mirrors vanilla BlockFalling.checkFallable fallInstantly branch without spawning an entity. */
+    private void worldflow$simulateInstantFall(World world, EntityFallingBlock falling) {
+        IBlockState state = falling.getBlock();
+        if (state == null) return;
+        BlockPos origin = falling.getOrigin();
+        BlockPos pos = origin != null ? origin.toImmutable()
+                : new BlockPos(net.minecraft.util.math.MathHelper.floor(falling.posX),
+                        net.minecraft.util.math.MathHelper.floor(falling.posY),
+                        net.minecraft.util.math.MathHelper.floor(falling.posZ));
+        if (pos.getY() < 0) return;
+        if (state.getBlock().isAir(state, world, pos)) return;
+        world.setBlockState(pos, net.minecraft.init.Blocks.AIR.getDefaultState(), 3);
+        BlockPos cursor = pos.down();
+        while (cursor.getY() > 0) {
+            IBlockState below = world.getBlockState(cursor);
+            if (!(below.getBlock().isAir(below, world, cursor)
+                    || net.minecraft.block.BlockFalling.canFallThrough(below))) {
+                break;
+            }
+            cursor = cursor.down();
+        }
+        if (cursor.getY() > 0) {
+            world.setBlockState(cursor.up(), state, 3);
         }
     }
 
@@ -349,7 +407,7 @@ public abstract class WorldMixin {
     @Inject(method = "getLightFromNeighborsFor", at = @At("HEAD"), cancellable = true)
     private void worldflow$onGetLightFromNeighborsFor(EnumSkyBlock type, BlockPos pos, CallbackInfoReturnable<Integer> cir) {
         if (ThreadLocalWorldView.isGenerating()) {
-            cir.setReturnValue(ThreadLocalWorldView.getLightFor((World) (Object) this, type, pos));
+            cir.setReturnValue(ThreadLocalWorldView.getLightFromNeighborsFor((World) (Object) this, type, pos));
         }
     }
 
@@ -362,15 +420,44 @@ public abstract class WorldMixin {
 
     @Inject(method = "checkLightFor(Lnet/minecraft/world/EnumSkyBlock;Lnet/minecraft/util/math/BlockPos;)Z", at = @At("HEAD"), cancellable = true)
     private void worldflow$onCheckLightFor(EnumSkyBlock lightType, BlockPos pos, CallbackInfoReturnable<Boolean> cir) {
-        if (ThreadLocalWorldView.isGenerating()) {
+        if (ThreadLocalWorldView.isGenerating() && !ThreadLocalWorldView.isLighting()) {
             cir.setReturnValue(true);
         }
     }
 
     @Inject(method = "checkLight(Lnet/minecraft/util/math/BlockPos;)Z", at = @At("HEAD"), cancellable = true)
     private void worldflow$onCheckLight(BlockPos pos, CallbackInfoReturnable<Boolean> cir) {
-        if (ThreadLocalWorldView.isGenerating()) {
+        if (ThreadLocalWorldView.isGenerating() && !ThreadLocalWorldView.isLighting()) {
             cir.setReturnValue(true);
+        }
+    }
+
+    @Inject(method = "setLightFor(Lnet/minecraft/world/EnumSkyBlock;Lnet/minecraft/util/math/BlockPos;I)V", at = @At("HEAD"), cancellable = true)
+    private void worldflow$onSetLightFor(EnumSkyBlock type, BlockPos pos, int value, CallbackInfo ci) {
+        if (ThreadLocalWorldView.isLighting()) {
+            ThreadLocalWorldView.setLightFor((World) (Object) this, type, pos, value);
+            ci.cancel();
+        }
+    }
+
+    @Inject(method = "notifyLightSet", at = @At("HEAD"), cancellable = true)
+    private void worldflow$onNotifyLightSet(BlockPos pos, CallbackInfo ci) {
+        if (ThreadLocalWorldView.isGenerating()) {
+            ci.cancel();
+        }
+    }
+
+    @Inject(method = "markBlockRangeForRenderUpdate(IIIIII)V", at = @At("HEAD"), cancellable = true)
+    private void worldflow$onMarkBlockRangeForRenderUpdate(int x1, int y1, int z1, int x2, int y2, int z2, CallbackInfo ci) {
+        if (ThreadLocalWorldView.isGenerating()) {
+            ci.cancel();
+        }
+    }
+
+    @Inject(method = "markBlockRangeForRenderUpdate(Lnet/minecraft/util/math/BlockPos;Lnet/minecraft/util/math/BlockPos;)V", at = @At("HEAD"), cancellable = true)
+    private void worldflow$onMarkBlockRangeForRenderUpdatePos(BlockPos min, BlockPos max, CallbackInfo ci) {
+        if (ThreadLocalWorldView.isGenerating()) {
+            ci.cancel();
         }
     }
 }

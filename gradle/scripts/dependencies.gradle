@@ -34,8 +34,8 @@ dependencies {
     // Include OSXNarratorBlocker by default for the dev env, for M1+ Macs
     runtimeOnly 'com.cleanroommc:osxnarratorblocker:1.0'
 
-    // OpenTerrainGenerator: compile-time only, needed for the conditional OTG mixin.
-    compileOnly files('libs/OpenTerrainGenerator-1.12.2-v9.7.jar')
+    // OTG-Flow: compile-time only, matches runtime jar (stock OTG 9.7 is unsupported).
+    compileOnly files('../OpenTerrainGenerator/build/libs/OTG-Flow-1.12.2-v9.7.1V.jar')
     compileOnly files('libs/RecurrentComplex-1.4.8.6.jar')
     compileOnly files('libs/RLTweaker-1.12.2-0.7.5.jar')
     compileOnly files('libs/fermiumasm-5.31.jar')
@@ -43,6 +43,13 @@ dependencies {
     compileOnly files('libs/nuclearcraft-1.12.2-2.19a.jar')
     compileOnly files('libs/RoguelikeDungeonsFnarEdition-1.12.2-2.4.6.jar')
     compileOnly files('libs/BiomesOPlenty-1.12.2-7.0.1.2445-universal.jar')
+    compileOnly files('libs/Alfheim-1.7.jar')
+    compileOnly files('libs/NoiseThreader-1.1.3.jar')
+    compileOnly files('libs/BattleTowers-1.12.2.jar')
+    compileOnly files('libs/DoomlikeDungeons-1.14.12-MC1.12.2.jar')
+    compileOnly files('libs/UniversalTweaks-1.12.2-1.20.1.jar')
+    compileOnly files('libs/Ice and Fire-2.0.9.jar')
+    compileOnly files('libs/lycanitesmobs-1.12.2-2.0.8.10.jar')
 
 
     // Example - Dependency descriptor:

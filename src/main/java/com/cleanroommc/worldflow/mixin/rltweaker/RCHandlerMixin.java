@@ -48,11 +48,11 @@ public abstract class RCHandlerMixin {
             reflector.planStaticStructuresInChunk(random, chunkPos, world, spawnPos, null);
             boolean generate = reflector.isGenerationEnabled(biome) && reflector.isGenerationEnabled(world.provider);
             if (world.provider.getDimension() == 0) {
-                double[] chunkArr = new double[]{chunkPos.x * 16 + 8, chunkPos.z * 16 + 8};
-                double[] spawnArr = new double[]{spawnPos.getX(), spawnPos.getZ()};
-                double spawnDistSq = reflector.distanceSq(chunkArr, spawnArr);
+                double dx = (double) (chunkPos.x * 16 + 8) - (double) spawnPos.getX();
+                double dz = (double) (chunkPos.z * 16 + 8) - (double) spawnPos.getZ();
+                double spawnDistSq = dx * dx + dz * dz;
                 float minDistSq = reflector.minDistToSpawnForGeneration();
-                generate &= spawnDistSq >= (double) (minDistSq *= minDistSq);
+                generate &= spawnDistSq >= (double) (minDistSq * minDistSq);
             }
             if (generate) {
                 this.planStructuresInChunk(random, chunkPos, world, biome);

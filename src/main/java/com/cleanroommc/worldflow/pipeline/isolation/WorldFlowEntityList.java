@@ -2,25 +2,31 @@ package com.cleanroommc.worldflow.pipeline.isolation;
 
 import net.minecraft.entity.Entity;
 
+import java.util.AbstractList;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.Iterator;
+import java.util.List;
 import java.util.ListIterator;
 import java.util.Spliterator;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
+import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
 
 /**
- * Drop-in replacement for {@code World.loadedEntityList} that tolerates the
- * parallel-generation workload: the server thread adds/removes entities while
- * feature workers read the list (e.g. NuclearCraft's {@code World.countEntities}
- * during a spawn check). Mutations are synchronized and every iterator is a
- * snapshot, so readers never see a {@link java.util.ConcurrentModificationException}
- * or a half-resized backing array.
+ * Drop-in replacement for {@code World.loadedEntityList}: mutations are server-owned
+ * (no monitor) and publish a fresh immutable array snapshot; readers (including
+ * feature workers) read the volatile snapshot lock-free.
  */
 public class WorldFlowEntityList extends ArrayList<Entity> {
+
+    private static final Entity[] EMPTY = new Entity[0];
+    private transient volatile Entity[] snapshot = EMPTY;
+    private transient int batchDepth;
+    private transient boolean batchDirty;
 
     public WorldFlowEntityList() {
         super();
@@ -30,138 +36,265 @@ public class WorldFlowEntityList extends ArrayList<Entity> {
         super(initialCapacity);
     }
 
-    @Override
-    public synchronized boolean add(Entity entity) {
-        return super.add(entity);
+    /** Coalesces multiple server-thread mutations into a single volatile array snapshot. */
+    public void beginBatch() {
+        this.batchDepth++;
+    }
+
+    public void endBatch() {
+        if (this.batchDepth > 0) {
+            this.batchDepth--;
+            if (this.batchDepth == 0 && this.batchDirty) {
+                this.batchDirty = false;
+                this.snapshot = super.toArray(EMPTY);
+            }
+        }
+    }
+
+    private void publishSnapshot() {
+        if (this.batchDepth > 0) {
+            this.batchDirty = true;
+            return;
+        }
+        this.snapshot = super.toArray(EMPTY);
     }
 
     @Override
-    public synchronized void add(int index, Entity element) {
+    public boolean add(Entity entity) {
+        boolean r = super.add(entity);
+        if (r) publishSnapshot();
+        return r;
+    }
+
+    @Override
+    public void add(int index, Entity element) {
         super.add(index, element);
+        publishSnapshot();
     }
 
     @Override
-    public synchronized boolean addAll(Collection<? extends Entity> c) {
-        return super.addAll(c);
+    public boolean addAll(Collection<? extends Entity> c) {
+        boolean r = super.addAll(c);
+        if (r) publishSnapshot();
+        return r;
     }
 
     @Override
-    public synchronized boolean addAll(int index, Collection<? extends Entity> c) {
-        return super.addAll(index, c);
+    public boolean addAll(int index, Collection<? extends Entity> c) {
+        boolean r = super.addAll(index, c);
+        if (r) publishSnapshot();
+        return r;
     }
 
     @Override
-    public synchronized boolean remove(Object o) {
-        return super.remove(o);
+    public boolean remove(Object o) {
+        boolean r = super.remove(o);
+        if (r) publishSnapshot();
+        return r;
     }
 
     @Override
-    public synchronized Entity remove(int index) {
-        return super.remove(index);
+    public Entity remove(int index) {
+        Entity e = super.remove(index);
+        publishSnapshot();
+        return e;
     }
 
     @Override
-    public synchronized boolean removeAll(Collection<?> c) {
-        return super.removeAll(c);
+    public boolean removeAll(Collection<?> c) {
+        boolean r = super.removeAll(c);
+        if (r) publishSnapshot();
+        return r;
     }
 
     @Override
-    public synchronized boolean retainAll(Collection<?> c) {
-        return super.retainAll(c);
+    public boolean retainAll(Collection<?> c) {
+        boolean r = super.retainAll(c);
+        if (r) publishSnapshot();
+        return r;
     }
 
     @Override
-    public synchronized boolean removeIf(Predicate<? super Entity> filter) {
-        return super.removeIf(filter);
+    public boolean removeIf(Predicate<? super Entity> filter) {
+        boolean r = super.removeIf(filter);
+        if (r) publishSnapshot();
+        return r;
     }
 
     @Override
-    public synchronized void clear() {
+    public void replaceAll(UnaryOperator<Entity> operator) {
+        super.replaceAll(operator);
+        publishSnapshot();
+    }
+
+    @Override
+    public void clear() {
         super.clear();
+        this.batchDirty = false;
+        this.snapshot = EMPTY;
     }
 
     @Override
-    public synchronized Entity set(int index, Entity element) {
-        return super.set(index, element);
+    public Entity set(int index, Entity element) {
+        Entity old = super.set(index, element);
+        publishSnapshot();
+        return old;
     }
 
     @Override
-    public synchronized int size() {
-        return super.size();
-    }
-
-    @Override
-    public synchronized boolean isEmpty() {
-        return super.isEmpty();
-    }
-
-    @Override
-    public synchronized Entity get(int index) {
-        return super.get(index);
-    }
-
-    @Override
-    public synchronized boolean contains(Object o) {
-        return super.contains(o);
-    }
-
-    @Override
-    public synchronized int indexOf(Object o) {
-        return super.indexOf(o);
-    }
-
-    @Override
-    public synchronized Object[] toArray() {
-        return super.toArray();
-    }
-
-    @Override
-    public synchronized <T> T[] toArray(T[] a) {
-        return super.toArray(a);
-    }
-
-    @Override
-    public synchronized void sort(Comparator<? super Entity> c) {
+    public void sort(Comparator<? super Entity> c) {
         super.sort(c);
+        publishSnapshot();
     }
 
     @Override
-    public synchronized Iterator<Entity> iterator() {
-        return new ArrayList<>(this).iterator();
+    public int size() {
+        return this.snapshot.length;
     }
 
     @Override
-    public synchronized ListIterator<Entity> listIterator() {
-        return new ArrayList<>(this).listIterator();
+    public boolean isEmpty() {
+        return this.snapshot.length == 0;
     }
 
     @Override
-    public synchronized ListIterator<Entity> listIterator(int index) {
-        return new ArrayList<>(this).listIterator(index);
+    public Entity get(int index) {
+        return this.snapshot[index];
     }
 
     @Override
-    public synchronized void forEach(Consumer<? super Entity> action) {
-        new ArrayList<>(this).forEach(action);
+    public boolean contains(Object o) {
+        Entity[] snap = this.snapshot;
+        if (o == null) {
+            for (Entity e : snap) if (e == null) return true;
+            return false;
+        }
+        for (Entity e : snap) if (o.equals(e)) return true;
+        return false;
     }
 
     @Override
-    public synchronized Spliterator<Entity> spliterator() {
-        return new ArrayList<>(this).spliterator();
+    public int indexOf(Object o) {
+        Entity[] snap = this.snapshot;
+        for (int i = 0; i < snap.length; i++) {
+            Entity e = snap[i];
+            if (o == null ? e == null : o.equals(e)) return i;
+        }
+        return -1;
     }
 
     @Override
-    public synchronized Stream<Entity> stream() {
-        return new ArrayList<>(this).stream();
+    public int lastIndexOf(Object o) {
+        Entity[] snap = this.snapshot;
+        for (int i = snap.length - 1; i >= 0; i--) {
+            Entity e = snap[i];
+            if (o == null ? e == null : o.equals(e)) return i;
+        }
+        return -1;
     }
 
     @Override
-    public synchronized Stream<Entity> parallelStream() {
-        return new ArrayList<>(this).parallelStream();
+    public Object[] toArray() {
+        return Arrays.copyOf(this.snapshot, this.snapshot.length, Object[].class);
     }
 
-    /** Snapshot copy under the list monitor. */
-    public synchronized java.util.ArrayList<Entity> worldflow$snapshot() {
-        return new java.util.ArrayList<>(this);
+    @Override
+    @SuppressWarnings("unchecked")
+    public <T> T[] toArray(T[] a) {
+        Entity[] snap = this.snapshot;
+        if (a.length < snap.length) {
+            return (T[]) Arrays.copyOf(snap, snap.length, a.getClass());
+        }
+        System.arraycopy(snap, 0, a, 0, snap.length);
+        if (a.length > snap.length) a[snap.length] = null;
+        return a;
+    }
+
+    private static final class SnapshotIterator implements Iterator<Entity> {
+        private final Entity[] data;
+        private int index;
+
+        SnapshotIterator(Entity[] data) {
+            this.data = data;
+        }
+
+        @Override
+        public boolean hasNext() {
+            return this.index < this.data.length;
+        }
+
+        @Override
+        public Entity next() {
+            if (this.index >= this.data.length) {
+                throw new java.util.NoSuchElementException();
+            }
+            return this.data[this.index++];
+        }
+    }
+
+    @Override
+    public Iterator<Entity> iterator() {
+        return new SnapshotIterator(this.snapshot);
+    }
+
+    @Override
+    public ListIterator<Entity> listIterator() {
+        return Arrays.asList(this.snapshot).listIterator();
+    }
+
+    @Override
+    public ListIterator<Entity> listIterator(int index) {
+        return Arrays.asList(this.snapshot).listIterator(index);
+    }
+
+    @Override
+    public void forEach(Consumer<? super Entity> action) {
+        for (Entity e : this.snapshot) {
+            action.accept(e);
+        }
+    }
+
+    @Override
+    public Spliterator<Entity> spliterator() {
+        return Arrays.spliterator(this.snapshot);
+    }
+
+    @Override
+    public Stream<Entity> stream() {
+        return Arrays.stream(this.snapshot);
+    }
+
+    @Override
+    public Stream<Entity> parallelStream() {
+        return Arrays.stream(this.snapshot).parallel();
+    }
+
+    @Override
+    public List<Entity> subList(int fromIndex, int toIndex) {
+        return Arrays.asList(this.snapshot).subList(fromIndex, toIndex);
+    }
+
+    @Override
+    public boolean containsAll(Collection<?> c) {
+        for (Object o : c) if (!this.contains(o)) return false;
+        return true;
+    }
+
+    @Override
+    public void ensureCapacity(int minCapacity) {
+        // no-op: snapshot-backed reads, backing ArrayList grows on demand
+    }
+
+    @Override
+    public void trimToSize() {
+        // no-op
+    }
+
+    /** Snapshot copy without any lock. */
+    public ArrayList<Entity> worldflow$snapshot() {
+        Entity[] snap = this.snapshot;
+        ArrayList<Entity> copy = new ArrayList<>(snap.length);
+        for (Entity e : snap) copy.add(e);
+        return copy;
     }
 }

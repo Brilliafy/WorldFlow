@@ -38,6 +38,13 @@ public abstract class WorldServerMixin {
     @Final
     private List<NextTickListEntry> pendingTickListEntriesThisTick;
 
+    @Inject(method = "isChunkLoaded", at = @At("HEAD"), cancellable = true)
+    private void worldflow$onIsChunkLoaded(int x, int z, boolean allowEmpty, CallbackInfoReturnable<Boolean> cir) {
+        if (ThreadLocalWorldView.isGenerating()) {
+            cir.setReturnValue(ThreadLocalWorldView.isChunkLoadedFast((WorldServer) (Object) this, x, z));
+        }
+    }
+
     @Inject(method = "tick()V", at = @At("HEAD"))
     private void worldflow$onWorldTick(CallbackInfo ci) {
         WorldServer world = (WorldServer) (Object) this;
@@ -186,6 +193,13 @@ public abstract class WorldServerMixin {
         world.profiler.endSection();
         this.pendingTickListEntriesThisTick.clear();
         cir.setReturnValue(!this.pendingTickListEntriesTreeSet.isEmpty());
+    }
+
+    @Inject(method = "fireBlockEvent", at = @At("HEAD"), cancellable = true)
+    private void worldflow$guardFireBlockEvent(net.minecraft.block.BlockEventData event, CallbackInfoReturnable<Boolean> cir) {
+        if (event != null && !((WorldServer) (Object) this).isBlockLoaded(event.getPosition())) {
+            cir.setReturnValue(false);
+        }
     }
 
     @Inject(method = "onEntityAdded", at = @At("HEAD"), cancellable = true)

@@ -51,14 +51,20 @@ public enum ChunkStatus {
     FEATURES(7, 1, "features"),
 
     /**
+     * Own feature decoration completed and private ProtoChunk is parked awaiting the
+     * 3x3 FEATURES_DONE barrier before running LIGHT and SPacketChunkData encoding.
+     */
+    FEATURES_DONE(8, 1, "features_done"),
+
+    /**
      * Skylight and block light propagation and calculation.
      */
-    LIGHT(8, 1, "light"),
+    LIGHT(9, 1, "light"),
 
     /**
      * Full chunk, published to live ChunkProviderServer.loadedChunks on the main thread.
      */
-    FULL(9, 0, "full");
+    FULL(10, 0, "full");
 
     private final int ordinalIndex;
     private final int taskRadius;

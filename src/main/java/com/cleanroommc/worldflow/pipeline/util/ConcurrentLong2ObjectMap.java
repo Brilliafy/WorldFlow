@@ -60,9 +60,26 @@ public final class ConcurrentLong2ObjectMap<V> extends AbstractLong2ObjectMap<V>
         return out;
     }
 
+    /** Lock-free weakly-consistent live view; no snapshot allocation. */
+    public java.util.Collection<V> liveValues() {
+        return this.backing.values();
+    }
+
     @Override
     public ObjectCollection<V> values() {
-        return new ObjectArrayList<>(backing.values());
+        int size = backing.size();
+        if (size <= 1) {
+            return new ObjectArrayList<>(backing.values());
+        }
+        // Canonical coordinate-key order so overlapping vanilla structures (MapGenStructure)
+        // apply deterministically instead of in arbitrary ConcurrentHashMap hash order.
+        java.util.ArrayList<Map.Entry<Long, V>> entries = new java.util.ArrayList<>(backing.entrySet());
+        entries.sort((a, b) -> Long.compare(a.getKey().longValue(), b.getKey().longValue()));
+        ObjectArrayList<V> sorted = new ObjectArrayList<>(entries.size());
+        for (int i = 0; i < entries.size(); i++) {
+            sorted.add(entries.get(i).getValue());
+        }
+        return sorted;
     }
 
     @Override

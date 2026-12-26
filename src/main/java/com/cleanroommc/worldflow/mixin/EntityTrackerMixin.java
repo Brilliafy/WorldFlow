@@ -39,7 +39,7 @@ public abstract class EntityTrackerMixin {
     @Inject(method = "untrack", at = @At("HEAD"), cancellable = true)
     private void worldflow$guardUntrack(Entity entityIn, CallbackInfo ci) {
         if (this.world != null && this.world.getMinecraftServer() != null && !this.world.getMinecraftServer().isCallingFromMinecraftThread()) {
-            WorldFlow.LOGGER.warn("[WorldFlow] Illegal off-thread EntityTracker.untrack call for entity {} on thread {}!",
+            WorldFlow.LOGGER.debug("[WorldFlow] Deferred off-thread EntityTracker.untrack call for entity {} on thread {}.",
                     entityIn != null ? entityIn.getName() : "null", Thread.currentThread().getName());
             this.world.getMinecraftServer().addScheduledTask(() -> ((EntityTracker) (Object) this).untrack(entityIn));
             ci.cancel();

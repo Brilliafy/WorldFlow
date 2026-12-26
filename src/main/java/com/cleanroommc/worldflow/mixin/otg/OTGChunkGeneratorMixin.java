@@ -13,7 +13,6 @@ import com.pg85.otg.forge.materials.ForgeMaterialData;
 import com.pg85.otg.forge.util.NBTHelper;
 import com.pg85.otg.forge.world.ForgeWorld;
 import com.pg85.otg.util.ChunkCoordinate;
-import com.pg85.otg.util.FifoMap;
 import com.pg85.otg.util.bo3.NamedBinaryTag;
 import net.minecraft.block.state.IBlockState;
 import net.minecraft.nbt.NBTTagCompound;
@@ -39,10 +38,12 @@ public abstract class OTGChunkGeneratorMixin {
     private com.pg85.otg.generator.ObjectSpawner spawner;
 
     @Shadow
-    private FifoMap unloadedChunksCache;
-
-    @Shadow
     private net.minecraft.util.datafix.DataFixer dataFixer;
+
+    @Inject(method = "<init>", at = @At("RETURN"), remap = false)
+    private void worldflow$initStrictSpawner(CallbackInfo ci) {
+        // OTG-Flow DETERMINISTIC_PARALLEL: per-worker spawners use coordinate-seeded RNG.
+    }
 
     @Inject(method = "getChunk(II)Lnet/minecraft/world/chunk/Chunk;",
             at = @At("HEAD"),
@@ -56,58 +57,6 @@ public abstract class OTGChunkGeneratorMixin {
                 cir.setReturnValue(chunk);
             }
         }
-    }
-
-    @Inject(method = "getBlocks(IIZ)Lnet/minecraft/world/chunk/Chunk;",
-            at = @At("HEAD"),
-            cancellable = true,
-            remap = false)
-    private void worldflow$onOTGGetBlocks(int chunkX, int chunkZ, boolean provideChunk, CallbackInfoReturnable<Chunk> cir) {
-        if (!ModConfig.CONCURRENCY.enableOTGParallelTerrain) {
-            return;
-        }
-        if (!com.cleanroommc.worldflow.pipeline.isolation.ThreadLocalWorldView.isGenerating()) {
-            return;
-        }
-
-        ChunkCoordinate chunkCoord = ChunkCoordinate.fromChunkCoords(chunkX, chunkZ);
-        Chunk chunk;
-        synchronized (this.unloadedChunksCache) {
-            chunk = (Chunk) this.unloadedChunksCache.get(chunkCoord);
-        }
-        if (chunk == null) {
-            chunk = OTGParallelContext.generateOTGChunk(this.world, chunkX, chunkZ);
-            if (chunk != null && !provideChunk) {
-                synchronized (this.unloadedChunksCache) {
-                    this.unloadedChunksCache.put(chunkCoord, chunk);
-                }
-            }
-        } else {
-            OTGParallelContext.fillBiomeArray(this.world, chunk);
-            chunk.generateSkylightMap();
-        }
-        if (chunk != null) {
-            cir.setReturnValue(chunk);
-        }
-    }
-
-    /**
-     * The parallel terrain path bypasses OTG's synchronized getBlocks(), which is the
-     * only place that fills {@code chunkBuffer}. Structure generation calls
-     * getHighestBlockInCurrentlyPopulatingChunk() during the generate() call; return
-     * this worker's buffer instead of the shared (null) field.
-     */
-    @Redirect(method = "getHighestBlockInCurrentlyPopulatingChunk",
-              at = @At(value = "FIELD",
-                       target = "Lcom/pg85/otg/forge/generator/OTGChunkGenerator;chunkBuffer:Lcom/pg85/otg/forge/generator/ForgeChunkBuffer;",
-                       opcode = Opcodes.GETFIELD),
-              remap = false)
-    private ForgeChunkBuffer worldflow$currentChunkBuffer(OTGChunkGenerator self) {
-        ForgeChunkBuffer parallel = OTGParallelContext.CURRENT_BUFFER.get();
-        if (parallel != null) {
-            return parallel;
-        }
-        return ((OTGChunkGeneratorAccessor) self).worldflow$getChunkBuffer();
     }
 
     @Inject(method = "setBlock(IIILcom/pg85/otg/common/LocalMaterialData;Lcom/pg85/otg/util/bo3/NamedBinaryTag;)V",
@@ -125,7 +74,7 @@ public abstract class OTGChunkGeneratorMixin {
         if (!(material instanceof ForgeMaterialData)) {
             return;
         }
-        IBlockState state = ((ForgeMaterialData) material).internalBlock();
+        IBlockState state = ((ForgeMaterialData) material).getBlockState();
         if (state == null) {
             ci.cancel();
             return;
@@ -160,7 +109,7 @@ public abstract class OTGChunkGeneratorMixin {
                     com.cleanroommc.worldflow.pipeline.isolation.ThreadLocalWorldView.getContext();
             ProtoChunk target = ctx != null ? ctx.lookup(key) : null;
             if (target == null) {
-                target = com.cleanroommc.worldflow.pipeline.GenerationScheduler.getInstance().getProtoChunkAny(key);
+                target = com.cleanroommc.worldflow.pipeline.GenerationScheduler.getInstance().getProtoChunkAny(worldServer, key);
             }
             if (target != null) {
                 target.setBlockState(pos, state, nmsTag);
@@ -170,19 +119,35 @@ public abstract class OTGChunkGeneratorMixin {
 
             Chunk chunk = com.cleanroommc.worldflow.pipeline.isolation.ThreadLocalWorldView.getChunk(worldServer, chunkX, chunkZ);
             if (chunk != null) {
-                chunk.setBlockState(pos, state);
-                if (nmsTag != null) {
-                    net.minecraft.tileentity.TileEntity te = chunk.getTileEntity(pos, Chunk.EnumCreateEntityType.CHECK);
-                    if (te == null && state.getBlock().hasTileEntity(state)) {
-                        te = state.getBlock().createTileEntity(worldServer, state);
+                // Fallback should still go through ProtoChunk when possible. If this is a
+                // raw loaded chunk, lock it via its IWorldFlowChunk lock rather than
+                // racing server reads/writes without synchronization.
+                boolean locked = false;
+                java.util.concurrent.locks.ReentrantLock lock = null;
+                if (chunk instanceof com.cleanroommc.worldflow.pipeline.IWorldFlowChunk) {
+                    lock = ((com.cleanroommc.worldflow.pipeline.IWorldFlowChunk) chunk).worldflow$chunkLock();
+                    lock.lock();
+                    locked = true;
+                }
+                try {
+                    chunk.setBlockState(pos, state);
+                    if (nmsTag != null) {
+                        net.minecraft.tileentity.TileEntity te = chunk.getTileEntity(pos, Chunk.EnumCreateEntityType.CHECK);
+                        if (te == null && state.getBlock().hasTileEntity(state)) {
+                            te = state.getBlock().createTileEntity(worldServer, state);
+                            if (te != null) {
+                                te.setWorld(worldServer);
+                                te.setPos(pos);
+                                chunk.addTileEntity(pos, te);
+                            }
+                        }
                         if (te != null) {
-                            te.setWorld(worldServer);
-                            te.setPos(pos);
-                            chunk.addTileEntity(pos, te);
+                            te.readFromNBT(nmsTag);
                         }
                     }
-                    if (te != null) {
-                        te.readFromNBT(nmsTag);
+                } finally {
+                    if (locked) {
+                        lock.unlock();
                     }
                 }
                 ci.cancel();
@@ -190,7 +155,7 @@ public abstract class OTGChunkGeneratorMixin {
             }
 
             if (ModConfig.GENERAL.enableCascadeFix && ModConfig.GENERAL.stageOTGBlocks) {
-                if (worldServer.getChunkProvider().getLoadedChunk(chunkX, chunkZ) == null) {
+                if ((worldServer.isCallingFromMinecraftThread() ? worldServer.getChunkProvider().getLoadedChunk(chunkX, chunkZ) : com.cleanroommc.worldflow.pipeline.isolation.PublishedChunkMirror.get(worldServer, chunkX, chunkZ)) == null) {
                     CascadeBlockBuffer.INSTANCE.stageBlock(worldServer, pos, state, nmsTag, "OTG/Dregora");
                     ci.cancel();
                 }
@@ -216,7 +181,7 @@ public abstract class OTGChunkGeneratorMixin {
         net.minecraft.world.World rawWorld = this.world.getWorld();
         if (rawWorld instanceof WorldServer) {
             WorldServer worldServer = (WorldServer) rawWorld;
-            Chunk chunk = worldServer.getChunkProvider().getLoadedChunk(chunkX, chunkZ);
+            Chunk chunk = worldServer.isCallingFromMinecraftThread() ? worldServer.getChunkProvider().getLoadedChunk(chunkX, chunkZ) : com.cleanroommc.worldflow.pipeline.isolation.PublishedChunkMirror.get(worldServer, chunkX, chunkZ);
             if (chunk != null) {
                 CascadeBlockBuffer.INSTANCE.flushChunk(worldServer, chunk);
             }

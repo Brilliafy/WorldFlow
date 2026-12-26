@@ -6,10 +6,20 @@
   "minVersion": "0.8.5",
   "compatibilityLevel": "JAVA_8",
   "mixins": [
-    "DynamicTreesProviderMixin",
     "DynamicTreesRandomMixin",
     "DynamicTreesBitmapMixin",
-    "DynamicTreesProviderRegistryMixin"
+    "DynamicTreesProviderRegistryMixin",
+    "DynamicTreesBranchMixin",
+    "DynamicTreesLeafClustersMixin",
+    "DynamicTreesJoCodeMixin",
+    "DynamicTreesBlockBranchMixin",
+    "DynamicTreesTreeGeneratorMixin",
+    "DynamicTreesWorldGeneratorTreesMixin",
+    "DynamicTreesPoissonDiscProviderMixin",
+    "DynamicTreesSimpleVoxmapMixin",
+    "DynamicTreesTreeHelperMixin",
+    "DynamicTreesNodeInflatorMixin",
+    "DynamicTreesBiomeRadiusMixin"
   ],
   "server": [],
   "client": []

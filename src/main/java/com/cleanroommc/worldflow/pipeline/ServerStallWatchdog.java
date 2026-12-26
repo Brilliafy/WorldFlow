@@ -94,7 +94,13 @@ public class ServerStallWatchdog {
 
             // Abort and interrupt the stalled generation request to keep server responsive to /stop
             long key = ChunkPos.asLong(cx, cz);
-            StatusHolder holder = GenerationScheduler.getInstance().getInFlight(key);
+            StatusHolder holder = null;
+            for (StatusHolder candidate : GenerationScheduler.getInstance().getInFlightSnapshot()) {
+                if (candidate != null && candidate.getChunkKey() == key) {
+                    holder = candidate;
+                    break;
+                }
+            }
             if (holder != null) {
                 WorldFlow.LOGGER.warn("[WORLD_FLOW_STALL] Force-completing stuck chunk [{}, {}] to resume server thread.", cx, cz);
                 Chunk chunk = holder.getProtoChunk().getChunk();
@@ -105,7 +111,7 @@ public class ServerStallWatchdog {
                 holder.getWorkerDoneFuture().complete(chunk);
                 holder.getFuture().complete(chunk);
                 holder.setOwnDecorationDone(true);
-                GenerationScheduler.getInstance().notifyNeighboursOfCompletion(cx, cz);
+                GenerationScheduler.getInstance().notifyNeighboursOfCompletion(holder.getWorld(), cx, cz);
             }
 
             Thread serverThread = mainServerThread;

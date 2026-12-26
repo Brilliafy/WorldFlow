@@ -14,6 +14,6 @@ public abstract class WorldRandomMixin {
 
     @Redirect(method = "<init>", at = @At(value = "NEW", target = "java/util/Random"))
     private static Random worldflow$threadLocalWorldRandom() {
-        return new ThreadLocalWorldRandom();
+        return new ThreadLocalWorldRandom(true);
     }
 }

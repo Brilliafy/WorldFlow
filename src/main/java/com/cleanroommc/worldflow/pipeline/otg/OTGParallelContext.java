@@ -1,6 +1,7 @@
 package com.cleanroommc.worldflow.pipeline.otg;
 
 import com.cleanroommc.worldflow.WorldFlow;
+import com.cleanroommc.worldflow.config.ModConfig;
 import com.pg85.otg.common.LocalWorld;
 import com.pg85.otg.forge.generator.ForgeChunkBuffer;
 import com.pg85.otg.forge.world.ForgeWorld;
@@ -24,37 +25,70 @@ public class OTGParallelContext {
     /** Per-worker buffer currently used by the parallel OTG terrain path. */
     public static final ThreadLocal<ForgeChunkBuffer> CURRENT_BUFFER = new ThreadLocal<>();
 
+    /** Epoch bumped on world unload / server stop so all worker threads drop stale ForgeWorlds. */
+    private static final java.util.concurrent.atomic.AtomicLong WORLD_EPOCH =
+            new java.util.concurrent.atomic.AtomicLong(0L);
+
+    private static final class EpochMap<V> {
+        long epoch = -1L;
+        final java.util.Map<ForgeWorld, V> map = new java.util.IdentityHashMap<>();
+
+        java.util.Map<ForgeWorld, V> current() {
+            long cur = WORLD_EPOCH.get();
+            if (this.epoch != cur) {
+                this.map.clear();
+                this.epoch = cur;
+            }
+            return this.map;
+        }
+    }
+
     /** Per-worker ObjectSpawner instances for lock-free parallel population. */
-    private static final ThreadLocal<java.util.Map<ForgeWorld, com.pg85.otg.generator.ObjectSpawner>> THREAD_LOCAL_SPAWNERS =
-            ThreadLocal.withInitial(java.util.WeakHashMap::new);
+    private static final ThreadLocal<EpochMap<com.pg85.otg.generator.ObjectSpawner>> THREAD_LOCAL_SPAWNERS =
+            ThreadLocal.withInitial(EpochMap::new);
+
+    /** Always false in OTG-Flow DETERMINISTIC_PARALLEL mode. */
+    public static boolean isStrictStockOtgWorld(net.minecraft.world.WorldServer world) {
+        return false;
+    }
+
+    public static boolean isStrictStockOtgForgeWorld(ForgeWorld world) {
+        return false;
+    }
 
     public static com.pg85.otg.generator.ObjectSpawner getThreadLocalSpawner(ForgeWorld world) {
         if (world == null) {
             return null;
         }
-        return THREAD_LOCAL_SPAWNERS.get().computeIfAbsent(world,
+        return THREAD_LOCAL_SPAWNERS.get().current().computeIfAbsent(world,
                 w -> new com.pg85.otg.generator.ObjectSpawner(w.getConfigs(), (LocalWorld) w));
     }
 
-    private static final ThreadLocal<java.util.Map<Integer, ChunkProviderOTG>> THREAD_LOCAL_PROVIDERS = ThreadLocal.withInitial(java.util.HashMap::new);
-    private static Constructor<ForgeChunkBuffer> bufferConstructor;
-    private static Method toChunkMethod;
-    private static boolean reflectionInit = false;
+    private static final ThreadLocal<EpochMap<ChunkProviderOTG>> THREAD_LOCAL_PROVIDERS =
+            ThreadLocal.withInitial(EpochMap::new);
+    private static volatile Constructor<ForgeChunkBuffer> bufferConstructor;
+    private static volatile Method toChunkMethod;
+    private static volatile boolean reflectionInit = false;
 
-    private static synchronized void initReflection() {
+    private static void initReflection() {
         if (reflectionInit) {
             return;
         }
-        try {
-            bufferConstructor = ForgeChunkBuffer.class.getDeclaredConstructor(ChunkCoordinate.class);
-            bufferConstructor.setAccessible(true);
+        synchronized (OTGParallelContext.class) {
+            if (reflectionInit) {
+                return;
+            }
+            try {
+                bufferConstructor = ForgeChunkBuffer.class.getDeclaredConstructor(ChunkCoordinate.class);
+                bufferConstructor.setAccessible(true);
 
-            toChunkMethod = ForgeChunkBuffer.class.getDeclaredMethod("toChunk", World.class);
-            toChunkMethod.setAccessible(true);
+                toChunkMethod = ForgeChunkBuffer.class.getDeclaredMethod("toChunk", World.class);
+                toChunkMethod.setAccessible(true);
 
-            reflectionInit = true;
-        } catch (Throwable t) {
-            WorldFlow.LOGGER.error("[WorldFlow] Failed to reflect ForgeChunkBuffer methods for OTG parallel generation", t);
+                reflectionInit = true;
+            } catch (Throwable t) {
+                WorldFlow.LOGGER.error("[WorldFlow] Failed to reflect ForgeChunkBuffer methods for OTG parallel generation", t);
+            }
         }
     }
 
@@ -62,31 +96,26 @@ public class OTGParallelContext {
         if (world == null) {
             return null;
         }
-        int dim = 0;
-        try {
-            if (world.getWorld() != null && world.getWorld().provider != null) {
-                dim = world.getWorld().provider.getDimension();
-            }
-        } catch (Throwable ignored) {
-        }
-        java.util.Map<Integer, ChunkProviderOTG> map = THREAD_LOCAL_PROVIDERS.get();
-        ChunkProviderOTG provider = map.get(dim);
+        java.util.Map<ForgeWorld, ChunkProviderOTG> map = THREAD_LOCAL_PROVIDERS.get().current();
+        ChunkProviderOTG provider = map.get(world);
         if (provider == null) {
             provider = new ChunkProviderOTG(world.getConfigs(), (LocalWorld) world);
-            map.put(dim, provider);
+            map.put(world, provider);
         }
         return provider;
     }
 
     public static Chunk generateOTGChunk(ForgeWorld world, int chunkX, int chunkZ) {
         initReflection();
-        if (bufferConstructor == null || toChunkMethod == null) {
+        Constructor<ForgeChunkBuffer> constructor = bufferConstructor;
+        Method toChunk = toChunkMethod;
+        if (constructor == null || toChunk == null) {
             return null;
         }
 
         ChunkCoordinate coord = ChunkCoordinate.fromChunkCoords(chunkX, chunkZ);
         try {
-            ForgeChunkBuffer buffer = bufferConstructor.newInstance(coord);
+            ForgeChunkBuffer buffer = constructor.newInstance(coord);
             ChunkProviderOTG provider = getProvider(world);
             CURRENT_BUFFER.set(buffer);
             try {
@@ -94,7 +123,7 @@ public class OTGParallelContext {
             } finally {
                 CURRENT_BUFFER.remove();
             }
-            Chunk chunk = (Chunk) toChunkMethod.invoke(buffer, world.getWorld());
+            Chunk chunk = (Chunk) toChunk.invoke(buffer, world.getWorld());
             if (chunk != null) {
                 fillBiomeArray(world, chunk);
                 chunk.generateSkylightMap();
@@ -107,15 +136,55 @@ public class OTGParallelContext {
     }
 
     /**
-     * Saved-id biome array per chunk. OTG's layered biome generator is expensive (recursive
-     * LayerBiomeInBiome/LayerZoom math) and the same chunk is queried by every neighbour that
-     * decorates around it, so results are cached once per chunk and copied out.
+     * Saved-id biome array per chunk. Keys include the Minecraft World + ChunkPos so
+     * Overworld/Nether/End and sequential worlds in the same JVM cannot contaminate
+     * each other's biomes.
      */
-    private static final java.util.concurrent.ConcurrentHashMap<Long, byte[]> BIOME_ARRAY_CACHE =
+    private static final java.util.concurrent.ConcurrentHashMap<Object, java.util.concurrent.ConcurrentHashMap<Long, byte[]>> BIOME_ARRAY_CACHE_BY_WORLD =
             new java.util.concurrent.ConcurrentHashMap<>();
-    private static final java.util.concurrent.ConcurrentHashMap<Long, short[]> OTG_CHUNK_BIOMES =
+    private static final java.util.concurrent.ConcurrentHashMap<Object, java.util.concurrent.ConcurrentHashMap<Long, short[]>> OTG_CHUNK_BIOMES_BY_WORLD =
             new java.util.concurrent.ConcurrentHashMap<>();
-    private static final int BIOME_ARRAY_CACHE_MAX = 16384;
+    private static final java.util.concurrent.ConcurrentHashMap<Object, java.util.concurrent.ConcurrentLinkedQueue<Long>> BIOME_ARRAY_ORDER_BY_WORLD =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<Object, java.util.concurrent.ConcurrentLinkedQueue<Long>> OTG_CHUNK_BIOMES_ORDER_BY_WORLD =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<Object, java.util.concurrent.atomic.AtomicInteger> BIOME_ARRAY_COUNT_BY_WORLD =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final java.util.concurrent.ConcurrentHashMap<Object, java.util.concurrent.atomic.AtomicInteger> OTG_CHUNK_BIOMES_COUNT_BY_WORLD =
+            new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static <V> void putBounded(java.util.concurrent.ConcurrentHashMap<Long, V> map,
+            java.util.concurrent.ConcurrentLinkedQueue<Long> order,
+            java.util.concurrent.atomic.AtomicInteger count,
+            long key, V value, int max) {
+        if (map.putIfAbsent(key, value) == null) {
+            count.incrementAndGet();
+            order.add(key);
+            if (count.get() > max) {
+                int target = Math.max(1, (int) (max * 0.8d));
+                int budget = Math.max(1, count.get() - target);
+                while (count.get() > target && budget-- > 0) {
+                    Long old = order.poll();
+                    if (old == null) break;
+                    if (map.remove(old) != null) count.decrementAndGet();
+                }
+            }
+        }
+    }
+
+    private static Object worldflow$worldKey(ForgeWorld world) {
+        if (world == null) {
+            return null;
+        }
+        try {
+            World mcWorld = world.getWorld();
+            if (mcWorld != null) {
+                return mcWorld;
+            }
+        } catch (Throwable ignored) {
+        }
+        return world;
+    }
 
     /**
      * All biome generators share one instance; the patched OTG layer chain keeps its
@@ -128,19 +197,42 @@ public class OTGParallelContext {
         return generator.getBiomes(array, x, z, sizeX, sizeZ, type);
     }
 
+    /** OTG-Flow is a hard dependency; OTG terrain + structures + populate always run parallel. */
+    public static boolean canParallelOtgPopulate() {
+        return true;
+    }
+
+    /** Releases caches owned by a single unloaded dimension world. */
+    public static void clearWorld(net.minecraft.world.WorldServer world) {
+        if (world == null) return;
+        TREE_WARMED.remove(world);
+        BIOME_ARRAY_CACHE_BY_WORLD.remove(world);
+        OTG_CHUNK_BIOMES_BY_WORLD.remove(world);
+        BIOME_ARRAY_ORDER_BY_WORLD.remove(world);
+        OTG_CHUNK_BIOMES_ORDER_BY_WORLD.remove(world);
+        BIOME_ARRAY_COUNT_BY_WORLD.remove(world);
+        OTG_CHUNK_BIOMES_COUNT_BY_WORLD.remove(world);
+        WORLD_EPOCH.incrementAndGet();
+    }
+
     /** Releases all world-scoped caches (singleplayer world reload / server stop). */
     public static void clearWorldCaches() {
-        BIOME_ARRAY_CACHE.clear();
-        OTG_CHUNK_BIOMES.clear();
+        BIOME_ARRAY_CACHE_BY_WORLD.clear();
+        OTG_CHUNK_BIOMES_BY_WORLD.clear();
+        BIOME_ARRAY_ORDER_BY_WORLD.clear();
+        OTG_CHUNK_BIOMES_ORDER_BY_WORLD.clear();
+        BIOME_ARRAY_COUNT_BY_WORLD.clear();
+        OTG_CHUNK_BIOMES_COUNT_BY_WORLD.clear();
         TREE_WARMED.clear();
+        WORLD_EPOCH.incrementAndGet();
         CURRENT_BUFFER.remove();
         THREAD_LOCAL_SPAWNERS.remove();
         THREAD_LOCAL_PROVIDERS.remove();
     }
 
     /** Worlds whose OTG tree resources were already pre-loaded. */
-    private static final java.util.Map<net.minecraft.world.WorldServer, Boolean> TREE_WARMED =
-            java.util.Collections.synchronizedMap(new java.util.WeakHashMap<>());
+    private static final java.util.concurrent.ConcurrentHashMap<net.minecraft.world.WorldServer, Boolean> TREE_WARMED =
+            new java.util.concurrent.ConcurrentHashMap<>();
 
     /**
      * Eagerly performs OTG's one-time {@code TreeGen.loadTrees} work on the calling
@@ -198,10 +290,29 @@ public class OTGParallelContext {
         }
     }
 
+    public static void removeChunkBiomes(ForgeWorld world, int chunkX, int chunkZ) {
+        if (world == null) return;
+        long key = ChunkPos.asLong(chunkX, chunkZ);
+        Object worldKey = worldflow$worldKey(world);
+        java.util.concurrent.ConcurrentHashMap<Long, short[]> shorts = OTG_CHUNK_BIOMES_BY_WORLD.get(worldKey);
+        if (shorts != null && shorts.remove(key) != null) {
+            java.util.concurrent.atomic.AtomicInteger c = OTG_CHUNK_BIOMES_COUNT_BY_WORLD.get(worldKey);
+            if (c != null) c.decrementAndGet();
+        }
+        java.util.concurrent.ConcurrentHashMap<Long, byte[]> bytes = BIOME_ARRAY_CACHE_BY_WORLD.get(worldKey);
+        if (bytes != null && bytes.remove(key) != null) {
+            java.util.concurrent.atomic.AtomicInteger c = BIOME_ARRAY_COUNT_BY_WORLD.get(worldKey);
+            if (c != null) c.decrementAndGet();
+        }
+    }
+
     public static short[] getChunkOTGBiomes(ForgeWorld world, int chunkX, int chunkZ) {
         if (world == null) return null;
+        Object worldKey = worldflow$worldKey(world);
+        java.util.concurrent.ConcurrentHashMap<Long, short[]> worldCache =
+                OTG_CHUNK_BIOMES_BY_WORLD.computeIfAbsent(worldKey, k -> new java.util.concurrent.ConcurrentHashMap<>());
         long key = ChunkPos.asLong(chunkX, chunkZ);
-        short[] cached = OTG_CHUNK_BIOMES.get(key);
+        short[] cached = worldCache.get(key);
         if (cached != null) {
             return cached;
         }
@@ -212,10 +323,8 @@ public class OTGParallelContext {
         }
 
         int[] biomeArray;
-        cached = OTG_CHUNK_BIOMES.get(key);
+        cached = worldCache.get(key);
         if (cached != null) return cached;
-        // CachedBiomeGeneratorMixin gives each worker a thread-local read-through cache;
-        // the generator monitor is no longer needed here.
         biomeArray = getBiomesSynchronized(biomeGenerator, null, chunkX * 16, chunkZ * 16, 16, 16,
                 com.pg85.otg.generator.biome.OutputType.DEFAULT_FOR_WORLD);
         if (biomeArray == null || biomeArray.length < 256) {
@@ -225,11 +334,13 @@ public class OTGParallelContext {
         for (int i = 0; i < 256; i++) {
             arr[i] = (short) biomeArray[i];
         }
-        if (OTG_CHUNK_BIOMES.size() >= BIOME_ARRAY_CACHE_MAX) {
-            OTG_CHUNK_BIOMES.clear();
-        }
-        OTG_CHUNK_BIOMES.putIfAbsent(key, arr);
-        return arr;
+        java.util.concurrent.ConcurrentLinkedQueue<Long> order =
+                OTG_CHUNK_BIOMES_ORDER_BY_WORLD.computeIfAbsent(worldKey, k -> new java.util.concurrent.ConcurrentLinkedQueue<>());
+        java.util.concurrent.atomic.AtomicInteger count =
+                OTG_CHUNK_BIOMES_COUNT_BY_WORLD.computeIfAbsent(worldKey, k -> new java.util.concurrent.atomic.AtomicInteger());
+        putBounded(worldCache, order, count, key, arr, CacheBudget.biomeArrayCacheMax());
+        short[] resolved = worldCache.get(key);
+        return resolved != null ? resolved : arr;
     }
 
     public static void fillBiomeArray(ForgeWorld world, Chunk chunk) {
@@ -242,8 +353,11 @@ public class OTGParallelContext {
             return;
         }
 
+        Object worldKey = worldflow$worldKey(world);
+        java.util.concurrent.ConcurrentHashMap<Long, byte[]> worldCache =
+                BIOME_ARRAY_CACHE_BY_WORLD.computeIfAbsent(worldKey, k -> new java.util.concurrent.ConcurrentHashMap<>());
         long cacheKey = ChunkPos.asLong(chunk.x, chunk.z);
-        byte[] saved = BIOME_ARRAY_CACHE.get(cacheKey);
+        byte[] saved = worldCache.get(cacheKey);
         if (saved == null) {
             short[] otgIds = getChunkOTGBiomes(world, chunk.x, chunk.z);
             if (otgIds == null) {
@@ -254,18 +368,26 @@ public class OTGParallelContext {
                 com.pg85.otg.common.LocalBiome biome = configProvider.getBiomeByOTGIdOrNull(otgIds[i] & 0xFFFF);
                 saved[i] = (byte) (biome != null && biome.getIds() != null ? biome.getIds().getSavedId() : 0);
             }
-            if (BIOME_ARRAY_CACHE.size() >= BIOME_ARRAY_CACHE_MAX) {
-                BIOME_ARRAY_CACHE.clear();
-            }
-            byte[] prev = BIOME_ARRAY_CACHE.putIfAbsent(cacheKey, saved);
-            if (prev != null) {
-                saved = prev;
+            java.util.concurrent.ConcurrentLinkedQueue<Long> order =
+                    BIOME_ARRAY_ORDER_BY_WORLD.computeIfAbsent(worldKey, k -> new java.util.concurrent.ConcurrentLinkedQueue<>());
+            java.util.concurrent.atomic.AtomicInteger count =
+                    BIOME_ARRAY_COUNT_BY_WORLD.computeIfAbsent(worldKey, k -> new java.util.concurrent.atomic.AtomicInteger());
+            putBounded(worldCache, order, count, cacheKey, saved, CacheBudget.biomeArrayCacheMax());
+            byte[] resolved = worldCache.get(cacheKey);
+            if (resolved != null) {
+                saved = resolved;
             }
         }
         System.arraycopy(saved, 0, chunkBiomeArray, 0, Math.min(saved.length, chunkBiomeArray.length));
     }
 
     public static void clear() {
-        THREAD_LOCAL_PROVIDERS.get().clear();
+        THREAD_LOCAL_PROVIDERS.get().current().clear();
+    }
+
+    public static void clearCurrentThreadCaches() {
+        CURRENT_BUFFER.remove();
+        THREAD_LOCAL_SPAWNERS.remove();
+        THREAD_LOCAL_PROVIDERS.remove();
     }
 }

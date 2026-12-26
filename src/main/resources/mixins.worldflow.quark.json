@@ -1,0 +1,17 @@
+{
+  "package": "com.cleanroommc.worldflow.mixin.quark",
+  "required": false,
+  "refmap": "mixins.worldflow.refmap.json",
+  "target": "@env(DEFAULT)",
+  "minVersion": "0.8.5",
+  "compatibilityLevel": "JAVA_8",
+  "mixins": [
+    "QuarkMultiChunkFeatureGeneratorMixin",
+    "QuarkStoneInfoBasedGeneratorMixin",
+    "QuarkSpeleothemGeneratorMixin",
+    "QuarkNetherFossilGeneratorMixin",
+    "QuarkBrokenPortalGeneratorMixin"
+  ],
+  "server": [],
+  "client": []
+}

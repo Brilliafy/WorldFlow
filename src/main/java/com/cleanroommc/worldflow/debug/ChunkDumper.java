@@ -119,17 +119,21 @@ public class ChunkDumper {
             }
         }
 
+        ChunkFingerprint.Digest fpA = ChunkFingerprint.digest(a);
+        ChunkFingerprint.Digest fpB = ChunkFingerprint.digest(b);
+        boolean fpDiff = !fpA.full.equals(fpB.full);
         String summary = String.format(
-                "[WorldFlow Diff] Chunk [%d, %d]: Biomes: %s (%d diffs) | HeightMap: %s (%d diffs) | Sections: %s (%d diffs)",
+                "[WorldFlow Diff] Chunk [%d, %d]: Biomes: %s (%d diffs) | HeightMap: %s (%d diffs) | Sections: %s (%d diffs) | FullHash: %s (%s/%s)",
                 x, z,
                 biomeDiffs == 0 ? "MATCH" : "DIFF", biomeDiffs,
                 hmDiffs == 0 ? "MATCH" : "DIFF", hmDiffs,
-                blockDiffs == 0 ? "MATCH" : "DIFF", blockDiffs
+                blockDiffs == 0 ? "MATCH" : "DIFF", blockDiffs,
+                fpDiff ? "DIFF" : "MATCH", fpA.full, fpB.full
         );
 
         WorldFlow.LOGGER.info(summary);
         sender.sendMessage(new TextComponentString(
-                (biomeDiffs == 0 && hmDiffs == 0 && blockDiffs == 0 ? TextFormatting.GREEN : TextFormatting.YELLOW) + summary
+                (biomeDiffs == 0 && hmDiffs == 0 && blockDiffs == 0 && !fpDiff ? TextFormatting.GREEN : TextFormatting.YELLOW) + summary
         ));
     }
 
@@ -138,6 +142,9 @@ public class ChunkDumper {
         try (PrintWriter pw = new PrintWriter(new FileWriter(targetFile))) {
             pw.printf("=== Chunk Dump: [%d, %d] Path: %s ===%n", chunk.x, chunk.z, label);
             pw.printf("IsPopulated: %b | IsLightPopulated: %b%n", chunk.isTerrainPopulated(), chunk.isLightPopulated());
+            ChunkFingerprint.Digest fp = ChunkFingerprint.digest(chunk);
+            pw.printf("Fingerprint full=%s biomes=%s hm=%s blocks=%s light=%s te=%s%n",
+                    fp.full, fp.biomes, fp.heightmap, fp.blocks, fp.light, fp.tileEntities);
 
             // Biomes
             byte[] biomes = chunk.getBiomeArray();
@@ -238,6 +245,8 @@ public class ChunkDumper {
         private int hmDiffs = 0;
         private int secMatches = 0;
         private int secDiffs = 0;
+        private int hashMatches = 0;
+        private int hashDiffs = 0;
         private final java.util.List<String> mismatchSamples = new java.util.ArrayList<>();
         private final long startTime;
         private long lastLogTime;
@@ -368,12 +377,16 @@ public class ChunkDumper {
                         }
                     }
                     if (secDiff == 0) secMatches++; else secDiffs++;
+                    ChunkFingerprint.Digest fpA = ChunkFingerprint.digest(inlineChunk);
+                    ChunkFingerprint.Digest fpB = ChunkFingerprint.digest(pipeChunk);
+                    boolean fpDiff = !fpA.full.equals(fpB.full);
+                    if (fpDiff) hashDiffs++; else hashMatches++;
 
                     checked++;
 
-                    if (bDiff > 0 || hmDiff > 0 || secDiff > 0) {
+                    if (bDiff > 0 || hmDiff > 0 || secDiff > 0 || fpDiff) {
                         if (mismatchSamples.size() < 10) {
-                            mismatchSamples.add(String.format("[%d, %d] -> Biomes: %d diffs, HM: %d diffs, Sections: %d diffs", x, z, bDiff, hmDiff, secDiff));
+                            mismatchSamples.add(String.format("[%d, %d] -> Biomes: %d, HM: %d, Sections: %d, hash: %s/%s", x, z, bDiff, hmDiff, secDiff, fpA.full, fpB.full));
                         }
                         // Write mismatch dumps
                         writeChunkDump(inlineChunk, new File(dumpsDir, String.format("mismatch_%d_%d_inline.txt", x, z)), "INLINE");
@@ -390,9 +403,9 @@ public class ChunkDumper {
                 if (now - lastLogTime >= 5000L || currentIndex >= targets.size()) {
                     lastLogTime = now;
                     send(server, sender, TextFormatting.GRAY + String.format(
-                            "[WorldFlow DiffArea] Progress: %d/%d (%.1f%%) | Biomes: %d/%d | HM: %d/%d | Sections: %d/%d",
+                            "[WorldFlow DiffArea] Progress: %d/%d (%.1f%%) | Biomes: %d/%d | HM: %d/%d | Sections: %d/%d | FullHash: %d/%d",
                             checked, targets.size(), (checked * 100.0) / targets.size(),
-                            biomeMatches, checked, hmMatches, checked, secMatches, checked
+                            biomeMatches, checked, hmMatches, checked, secMatches, checked, hashMatches, checked
                     ));
                 }
 
@@ -434,8 +447,13 @@ public class ChunkDumper {
                         "Sections:  %d MATCH (%.1f%%) / %d DIFF",
                         secMatches, sPct, secDiffs
                 ));
+                double hPct = checked > 0 ? (hashMatches * 100.0) / checked : 0.0;
+                send(server, sender, (hashDiffs == 0 ? TextFormatting.GREEN : TextFormatting.RED) + String.format(
+                        "FullHash:  %d MATCH (%.1f%%) / %d DIFF",
+                        hashMatches, hPct, hashDiffs
+                ));
 
-                if (biomeDiffs == 0 && hmDiffs == 0 && secDiffs == 0) {
+                if (biomeDiffs == 0 && hmDiffs == 0 && secDiffs == 0 && hashDiffs == 0) {
                     send(server, sender, TextFormatting.GREEN + "[WorldFlow DiffArea] SUCCESS: All " + checked + " sampled chunks are bit-identical between inline and pipeline!");
                 } else {
                     send(server, sender, TextFormatting.RED + "[WorldFlow DiffArea] Found mismatches! First mismatching chunks:");

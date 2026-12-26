@@ -95,10 +95,6 @@ public abstract class ForgeWorldMixin {
         return null;
     }
 
-    private static final ThreadLocal<java.util.HashMap<Long, LocalBiome>> WORLD_FLOW_BIOME_CACHE =
-            ThreadLocal.withInitial(java.util.HashMap::new);
-    private static final int WORLD_FLOW_BIOME_CACHE_MAX = 16384;
-
     @Inject(method = "getCalculatedBiome", at = @At("HEAD"), cancellable = true, remap = false)
     private void worldflow$onGetCalculatedBiome(int x, int z, CallbackInfoReturnable<LocalBiome> cir) {
         ForgeWorld self = (ForgeWorld) (Object) this;

@@ -1,0 +1,21 @@
+{
+  "package": "com.cleanroommc.worldflow.mixin.betternether",
+  "required": false,
+  "refmap": "mixins.worldflow.refmap.json",
+  "target": "@env(DEFAULT)",
+  "minVersion": "0.8.5",
+  "compatibilityLevel": "JAVA_8",
+  "mixins": [
+    "BNWorldGeneratorMixin",
+    "BNWorldGeneratorParallelMixin",
+    "CityStructureManagerMixin",
+    "PermutationTableMixin",
+    "WorleyNoiseID3DMixin",
+    "WorleyNoiseMixin",
+    "NetherBiomeMixin",
+    "BigStructureMixin",
+    "StructureManagerMixin"
+  ],
+  "server": [],
+  "client": []
+}

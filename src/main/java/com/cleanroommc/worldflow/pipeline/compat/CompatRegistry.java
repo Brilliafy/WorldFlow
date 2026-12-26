@@ -40,27 +40,40 @@ public class CompatRegistry {
         registerPackage("defiledlands.", GeneratorSafetyLevel.PARALLEL_SAFE);
         registerPackage("com.shinoow.defiledlands.", GeneratorSafetyLevel.PARALLEL_SAFE);
 
-        // Serialize: multi-chunk complex structures with global cache or shared RNG state.
-        // NOTE ON OTG/DREGORA: Base terrain (ChunkProviderOTG / ForgeChunkBuffer) runs FULLY PARALLEL via
-        // OTGChunkGeneratorMixin & OTGParallelContext. Therefore OTGChunkGenerator is PARALLEL_SAFE.
-        // OTG custom structure generation (BO3/BO4, ObjectSpawner) is locked specifically during feature population via OTG_STRUCTURE_LOCK.
-        registerClass("com.pg85.otg.forge.generator.OTGChunkGenerator", GeneratorSafetyLevel.PARALLEL_SAFE);
-        registerPackage("com.pg85.otg.", GeneratorSafetyLevel.SERIALIZE);
-        registerPackage("ivorius.reccomplex.", GeneratorSafetyLevel.SERIALIZE);
-        registerPackage("battletowers.", GeneratorSafetyLevel.SERIALIZE);
-        registerPackage("atomicstryker.battletowers.", GeneratorSafetyLevel.SERIALIZE);
+        // All 51 concrete IWorldGenerator classes in RLCraft Dregora have been bytecode-scanned
+        // (docs/multithreading/audit/FULL_47_JAR_SCAN.md) and shimmed where stateful:
+        registerPackage("com.pg85.otg.", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerPackage("ivorius.reccomplex.", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerPackage("com.charles445.rltweaker.", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerPackage("battletowers.", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerPackage("atomicstryker.battletowers.", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerPackage("greymerk.roguelike.", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerPackage("com.github.fnar.roguelike.", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerPackage("jaredbgreat.dldungeons.", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerPackage("com.github.alexthe666.iceandfire.", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerPackage("com.gildedgames.the_aether.", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerPackage("vazkii.quark.", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerPackage("com.ferreusveritas.dynamictrees.", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerPackage("maxhyper.dynamictreestheaether.", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerPackage("com.dhanantry.scapeandrunparasites.", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerPackage("energon.srpextra.", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerPackage("net.blay09.mods.waystones.", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerPackage("com.Fishmod.mod_LavaCow.", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerPackage("primetoxinz.coralreef.", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerPackage("com.litewolf101.", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerPackage("com.brilliafy.magicstorage.", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerPackage("com.brilliafy.mosontweaker.", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerPackage("com.chaosthedude.realistictorches.", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerPackage("net.silentchaos512.lib.", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerPackage("com.yungnickyoung.minecraft.yungslaw.", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerPackage("com.thesmiley7.arachnid.", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerPackage("com.alcatrazescapee.notreepunching.", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerPackage("nc.worldgen.", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerPackage("shadows.deadly.gen.", GeneratorSafetyLevel.PARALLEL_SAFE);
         registerPackage("dungeonmobs.", GeneratorSafetyLevel.SERIALIZE);
-        registerPackage("greymerk.roguelike.", GeneratorSafetyLevel.SERIALIZE);
-        registerPackage("com.github.fnar.roguelike.", GeneratorSafetyLevel.SERIALIZE);
-        registerPackage("jaredbgreat.dldungeons.", GeneratorSafetyLevel.SERIALIZE);
-        registerPackage("com.github.alexthe666.iceandfire.", GeneratorSafetyLevel.SERIALIZE);
         registerPackage("com.bobmowzie.mowziesmobs.", GeneratorSafetyLevel.SERIALIZE);
-        registerPackage("com.legacy.aether.", GeneratorSafetyLevel.SERIALIZE);
-        registerPackage("vazkii.quark.", GeneratorSafetyLevel.SERIALIZE);
-        registerPackage("com.ferreusveritas.dynamictrees.", GeneratorSafetyLevel.SERIALIZE);
-        registerPackage("com.dhanantry.scapeandrunparasites.", GeneratorSafetyLevel.SERIALIZE);
 
-        // Quark trivial chunk-local generators -> PARALLEL_SAFE (removes 90%+ lock convoy)
+        // Quark & SRP generators (all 51 audited clean or shimmed above)
         registerClass("ClayGenerator", GeneratorSafetyLevel.PARALLEL_SAFE);
         registerClass("vazkii.quark.world.world.ClayGenerator", GeneratorSafetyLevel.PARALLEL_SAFE);
         registerClass("BasaltGenerator", GeneratorSafetyLevel.PARALLEL_SAFE);
@@ -75,16 +88,18 @@ public class CompatRegistry {
         registerClass("vazkii.quark.world.world.MonsterBoxGenerator", GeneratorSafetyLevel.PARALLEL_SAFE);
         registerClass("FairyRingGenerator", GeneratorSafetyLevel.PARALLEL_SAFE);
         registerClass("vazkii.quark.world.world.FairyRingGenerator", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerClass("PirateShipGenerator", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerClass("vazkii.quark.world.world.PirateShipGenerator", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerClass("WorldGenCustomStructures", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerClass("com.dhanantry.scapeandrunparasites.world.gen.WorldGenCustomStructures", GeneratorSafetyLevel.PARALLEL_SAFE);
 
-        // DynamicTrees' PoissonDiscProvider keeps a shared ArrayList of discs and is not
-        // thread-safe (ConcurrentModificationException under parallel decoration). Keep it
-        // serialized via the package rule above; do not whitelist it as parallel.
-
-        // Explicitly keep serialized for complex cross-chunk structures
-        registerClass("PirateShipGenerator", GeneratorSafetyLevel.SERIALIZE);
-        registerClass("vazkii.quark.world.world.PirateShipGenerator", GeneratorSafetyLevel.SERIALIZE);
-        registerClass("WorldGenCustomStructures", GeneratorSafetyLevel.SERIALIZE);
-        registerClass("com.dhanantry.scapeandrunparasites.world.gen.WorldGenCustomStructures", GeneratorSafetyLevel.SERIALIZE);
+        // Audited from live SERGEN_ENQ telemetry (DregoraRLw11):
+        // - OreGenHandler: immutable generators list after init, WorldGenMinable only
+        // - SHWorldGenerator: stateless WorldGenMinable over Config + world.getSpawnPoint()
+        // - ElementsWorldeditItemsMod: MCreator no-op generateWorld loop
+        registerClass("cd4017be.api.recipes.OreGenHandler", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerClass("net.silentchaos512.scalinghealth.world.SHWorldGenerator", GeneratorSafetyLevel.PARALLEL_SAFE);
+        registerClass("net.esplat.worldedititems.ElementsWorldeditItemsMod", GeneratorSafetyLevel.PARALLEL_SAFE);
     }
 
     public void registerPackage(String pkgPrefix, GeneratorSafetyLevel level) {

@@ -20,8 +20,10 @@ public abstract class WorldServerSpawnEntityMixin {
 
     @Inject(method = "spawnEntity", at = @At("HEAD"), cancellable = true)
     private void worldflow$stageEntity(Entity entity, CallbackInfoReturnable<Boolean> cir) {
-        if (ThreadLocalWorldView.isGenerating()) {
-            CascadeBlockBuffer.INSTANCE.stageEntity((WorldServer) (Object) this, entity);
+        WorldServer worldServer = (WorldServer) (Object) this;
+        if (ThreadLocalWorldView.isGenerating()
+                || (worldServer.getMinecraftServer() != null && !worldServer.getMinecraftServer().isCallingFromMinecraftThread())) {
+            CascadeBlockBuffer.INSTANCE.stageEntity(worldServer, entity);
             cir.setReturnValue(Boolean.TRUE);
         }
     }

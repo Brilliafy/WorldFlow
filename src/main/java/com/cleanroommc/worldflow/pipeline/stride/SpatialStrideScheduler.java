@@ -12,23 +12,21 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
 /**
- * 4-Phase Spatial Stride Scheduler.
+ * 9-Phase Spatial Stride Scheduler.
  *
- * Mathematically guarantees zero lock contention and zero race conditions
- * during chunk population by partitioning an area into 4 disjoint spatial phases:
- *
- *   Phase 0: (x & 1) == 0 && (z & 1) == 0
- *   Phase 1: (x & 1) == 0 && (z & 1) == 1
- *   Phase 2: (x & 1) == 1 && (z & 1) == 0
- *   Phase 3: (x & 1) == 1 && (z & 1) == 1
- *
- * Invariant: For any two chunks C1, C2 in the same phase,
- * |x1 - x2| >= 2 OR |z1 - z2| >= 2.
- * Thus their 3x3 population influence zones never overlap.
+ * Partitions chunks by (x mod 3, z mod 3) into 9 colors. For any two chunks in the
+ * same color, |x1 - x2| >= 3 OR |z1 - z2| >= 3, so their 3x3 write stencils are
+ * mathematically disjoint. Phases are ordered 0..8 without global join barriers.
  */
 public class SpatialStrideScheduler {
 
     public static final SpatialStrideScheduler INSTANCE = new SpatialStrideScheduler();
+
+    public static final int PHASE_COUNT = 9;
+
+    public static int computePhase(int x, int z) {
+        return Math.floorMod(x, 3) * 3 + Math.floorMod(z, 3);
+    }
 
     public static class StrideChunkEntry {
         public final int x;
@@ -53,64 +51,49 @@ public class SpatialStrideScheduler {
         int minZ = centerZ - radius;
         int maxZ = centerZ + radius;
 
-        // Stage 1: Pre-prime BaseGen (CARVERS) for area plus 1-chunk border in parallel
-        List<CompletableFuture<Chunk>> primerFutures = new ArrayList<>();
+        List<net.minecraft.util.math.ChunkPos> targets = new ArrayList<>();
+        for (int x = minX; x <= maxX; x++) {
+            for (int z = minZ; z <= maxZ; z++) {
+                targets.add(new net.minecraft.util.math.ChunkPos(x, z));
+            }
+        }
+        GenerationScheduler.getInstance().registerBatchTargets(world, targets);
+
+        // Stage 1: Pre-prime halo CARVERS only for the 1-chunk border ring. Interior
+        // FULL targets go through the bounded phase-ordered admission queue so the
+        // in-flight window can never be bypassed/overfilled during submission.
         for (int x = minX - 1; x <= maxX + 1; x++) {
             for (int z = minZ - 1; z <= maxZ + 1; z++) {
-                CompletableFuture<Chunk> carverFuture = GenerationScheduler.getInstance().requestCarversChunk(world, x, z);
-                if (carverFuture != null) {
-                    primerFutures.add(carverFuture);
+                if (x >= minX && x <= maxX && z >= minZ && z <= maxZ) {
+                    continue;
                 }
+                GenerationScheduler.getInstance().requestCarversChunk(world, x, z);
             }
         }
 
-        // Wait for all base terrain priming to finish so all 3x3 neighbours are guaranteed ready
-        try {
-            CompletableFuture.allOf(primerFutures.toArray(new CompletableFuture[0])).join();
-        } catch (Throwable t) {
-            WorldFlow.LOGGER.warn("[SpatialStrideScheduler] BaseGen priming had partial errors, proceeding with features", t);
-        }
-
-        // Stage 2: Partition target chunks into 4 phases
         @SuppressWarnings("unchecked")
-        List<StrideChunkEntry>[] phases = new List[4];
-        for (int i = 0; i < 4; i++) {
+        List<StrideChunkEntry>[] phases = new List[PHASE_COUNT];
+        for (int i = 0; i < PHASE_COUNT; i++) {
             phases[i] = new ArrayList<>();
         }
-
         List<StrideChunkEntry> allEntries = new ArrayList<>();
         for (int x = minX; x <= maxX; x++) {
             for (int z = minZ; z <= maxZ; z++) {
-                int phaseIndex = ((x & 1) << 1) | (z & 1);
+                int phaseIndex = computePhase(x, z);
                 StrideChunkEntry entry = new StrideChunkEntry(x, z, phaseIndex, null);
                 phases[phaseIndex].add(entry);
                 allEntries.add(entry);
             }
         }
 
-        // Stage 3: Dispatch Phase 0, 1, 2, 3 sequentially
-        for (int p = 0; p < 4; p++) {
-            List<StrideChunkEntry> phaseList = phases[p];
-            if (phaseList.isEmpty()) continue;
-
-            List<CompletableFuture<Chunk>> phaseFutures = new ArrayList<>(phaseList.size());
-            for (StrideChunkEntry entry : phaseList) {
-                CompletableFuture<Chunk> f = GenerationScheduler.getInstance().requestChunk(
+        // Submit phases in order; GenerationScheduler enforces local phase dependency edges
+        // without draining all workers at global allOf().join() barriers.
+        for (int p = 0; p < PHASE_COUNT; p++) {
+            for (StrideChunkEntry entry : phases[p]) {
+                entry.future = GenerationScheduler.getInstance().requestChunk(
                         world, entry.x, entry.z, ChunkStatus.FULL, GenerationPriority.IMMEDIATE);
-                entry.future = f;
-                if (f != null) {
-                    phaseFutures.add(f);
-                }
-            }
-
-            // Await completion of this disjoint phase before moving to next phase
-            try {
-                CompletableFuture.allOf(phaseFutures.toArray(new CompletableFuture[0])).join();
-            } catch (Throwable t) {
-                WorldFlow.LOGGER.warn("[SpatialStrideScheduler] Phase {} had partial errors, continuing", p, t);
             }
         }
-
         return allEntries;
     }
 }

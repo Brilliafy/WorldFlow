@@ -46,12 +46,34 @@ public class WorldFlowMixinPlugin implements IMixinConfigPlugin {
             case "BOPPlantStateMixin":
                 return modLoaded("biomesoplenty");
             case "WorldEditor1_12LootMixin":
+            case "RectSolidMixin":
+            case "RoguelikeDyeColorMixin":
+            case "RoguelikeWoodMixin":
+            case "RoguelikeDesignPatternMixin":
+            case "RoguelikePlatformsRoomMixin":
+            case "RoguelikeBuiltinThemeSettingsMixin":
+            case "RoguelikeBaseItemMapperMixin":
                 return modLoaded("roguelike");
             case "RadiationHelperMixin":
                 return modLoaded("nuclearcraft");
             default:
                 if (mixinClassName.startsWith("com.cleanroommc.worldflow.mixin.otg.")) {
                     return modLoaded("openterraingenerator");
+                }
+                if (mixinClassName.startsWith("com.cleanroommc.worldflow.mixin.bettercaves.")) {
+                    return modLoaded("bettercaves");
+                }
+                if (mixinClassName.startsWith("com.cleanroommc.worldflow.mixin.bettermineshafts.")) {
+                    return modLoaded("bettermineshafts");
+                }
+                if (mixinClassName.startsWith("com.cleanroommc.worldflow.mixin.arachnid.")) {
+                    return modLoaded("arachnid");
+                }
+                if (mixinClassName.startsWith("com.cleanroommc.worldflow.mixin.srp.")) {
+                    return modLoaded("srparasites");
+                }
+                if (mixinClassName.startsWith("com.cleanroommc.worldflow.mixin.sereneseasons.")) {
+                    return modLoaded("sereneseasons");
                 }
                 return true;
         }

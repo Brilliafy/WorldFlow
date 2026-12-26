@@ -54,7 +54,15 @@ public class GenerationContext {
         }
 
         // If target chunk is already in memory, it will not trigger a disk or generation cascade
-        if (world.getChunkProvider().getLoadedChunk(targetChunkX, targetChunkZ) != null) {
+        net.minecraft.world.chunk.Chunk loaded;
+        if (world instanceof net.minecraft.world.WorldServer
+                && ((net.minecraft.world.WorldServer) world).getMinecraftServer() != null
+                && ((net.minecraft.world.WorldServer) world).getMinecraftServer().isCallingFromMinecraftThread()) {
+            loaded = world.getChunkProvider().getLoadedChunk(targetChunkX, targetChunkZ);
+        } else {
+            loaded = com.cleanroommc.worldflow.pipeline.isolation.PublishedChunkMirror.get(world, targetChunkX, targetChunkZ);
+        }
+        if (loaded != null) {
             return false;
         }
 

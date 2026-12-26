@@ -6,7 +6,8 @@
   "minVersion": "0.8.5",
   "compatibilityLevel": "JAVA_8",
   "mixins": [
-    "RadiationHelperMixin"
+    "RadiationHelperMixin",
+    "OreGeneratorMixin"
   ],
   "plugin": "com.cleanroommc.worldflow.mixin.WorldFlowMixinPlugin"
 }

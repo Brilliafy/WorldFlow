@@ -5,11 +5,14 @@ import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Overwrite;
 import org.spongepowered.asm.mixin.Shadow;
 
+import java.util.Arrays;
+
 /**
  * DynamicTrees' SimpleBitmap keeps dstOffsety/srcOffsety/runH in static fields.
  * Those are per-call scratch values, so two feature workers overwrite each other's
- * offsets and index past the bitmap. Replace the blit primitives with local scratch
- * variables; no shared state and no monitor.
+ * offsets and index past the bitmap. Inlines local scratch variables (zero heap
+ * allocation, replacing the previous per-call {@code int[3]}), hoists array refs out
+ * of loops, and clears in place with {@link Arrays#fill}.
  */
 @Mixin(targets = "com.ferreusveritas.dynamictrees.util.SimpleBitmap", remap = false)
 public abstract class DynamicTreesBitmapMixin {
@@ -21,47 +24,44 @@ public abstract class DynamicTreesBitmapMixin {
 
     @Shadow public abstract int[] getBits();
 
-    private int[] worldflow$prep(int relX, int relY, SimpleBitmap src) {
-        if (relX <= -src.getW() || relX >= this.w || relY <= -src.getH() || relY >= this.h
-                || (!this.touched && !src.touched)) {
-            return null;
-        }
-        int dst;
-        int srcOff;
-        if (relY >= 0) {
-            dst = relY;
-            srcOff = 0;
-        } else {
-            dst = 0;
-            srcOff = -relY;
-        }
-        int run = Math.min(this.h - dst, Math.min(src.getH(), this.h - relY) - srcOff);
-        return new int[]{dst, srcOff, run};
+    /**
+     * @author WorldFlow
+     * @reason Clear backing array in place instead of allocating new int[this.h].
+     */
+    @Overwrite
+    public SimpleBitmap clear() {
+        Arrays.fill(this.bits, 0);
+        this.touched = false;
+        return (SimpleBitmap) (Object) this;
     }
 
     /**
      * @author WorldFlow
-     * @reason static blit scratch fields race between feature workers
+     * @reason Zero-alloc local scratch variables replacing racing static fields + hoisted array refs.
      */
     @Overwrite
     public boolean isColliding(int relX, int relY, SimpleBitmap src) {
-        int[] s = worldflow$prep(relX, relY, src);
-        if (s == null) {
+        int srcW = src.getW();
+        int srcH = src.getH();
+        if (relX <= -srcW || relX >= this.w || relY <= -srcH || relY >= this.h
+                || (!this.touched && !src.touched)) {
             return false;
         }
-        int dst = s[0];
-        int srcOff = s[1];
-        int runH = s[2];
+        int dst = relY >= 0 ? relY : 0;
+        int srcOff = relY >= 0 ? 0 : -relY;
+        int runH = Math.min(this.h - dst, Math.min(srcH, this.h - relY) - srcOff);
+        int[] dstBits = this.bits;
+        int[] srcBits = src.getBits();
         if (relX < 0) {
-            relX = -relX;
+            int shift = -relX;
             while (runH-- > 0) {
-                if ((this.bits[dst++] << relX & src.getBits()[srcOff++]) != 0) {
+                if ((dstBits[dst++] << shift & srcBits[srcOff++]) != 0) {
                     return true;
                 }
             }
         } else {
             while (runH-- > 0) {
-                if ((this.bits[dst++] & src.getBits()[srcOff++] << relX) != 0) {
+                if ((dstBits[dst++] & srcBits[srcOff++] << relX) != 0) {
                     return true;
                 }
             }
@@ -69,61 +69,91 @@ public abstract class DynamicTreesBitmapMixin {
         return false;
     }
 
+    /**
+     * @author WorldFlow
+     * @reason Zero-alloc local scratch variables replacing racing static fields + hoisted array refs.
+     */
     @Overwrite
     public void BlitOr(int relX, int relY, SimpleBitmap src) {
-        int[] s = worldflow$prep(relX, relY, src);
-        if (s == null) return;
-        int dst = s[0], srcOff = s[1], runH = s[2];
+        int srcW = src.getW();
+        int srcH = src.getH();
+        if (relX <= -srcW || relX >= this.w || relY <= -srcH || relY >= this.h
+                || (!this.touched && !src.touched)) {
+            return;
+        }
+        int dst = relY >= 0 ? relY : 0;
+        int srcOff = relY >= 0 ? 0 : -relY;
+        int runH = Math.min(this.h - dst, Math.min(srcH, this.h - relY) - srcOff);
+        int[] dstBits = this.bits;
+        int[] srcBits = src.getBits();
         if (relX < 0) {
-            relX = -relX;
+            int shift = -relX;
             while (runH-- > 0) {
-                int n = dst++;
-                this.bits[n] = this.bits[n] | src.getBits()[srcOff++] >>> relX;
+                dstBits[dst++] |= srcBits[srcOff++] >>> shift;
             }
         } else {
             while (runH-- > 0) {
-                int n = dst++;
-                this.bits[n] = this.bits[n] | src.getBits()[srcOff++] << relX;
+                dstBits[dst++] |= srcBits[srcOff++] << relX;
             }
         }
         this.touched = true;
     }
 
+    /**
+     * @author WorldFlow
+     * @reason Zero-alloc local scratch variables replacing racing static fields + hoisted array refs.
+     */
     @Overwrite
     public void BlitSub(int relX, int relY, SimpleBitmap src) {
-        int[] s = worldflow$prep(relX, relY, src);
-        if (s == null) return;
-        int dst = s[0], srcOff = s[1], runH = s[2];
+        int srcW = src.getW();
+        int srcH = src.getH();
+        if (relX <= -srcW || relX >= this.w || relY <= -srcH || relY >= this.h
+                || (!this.touched && !src.touched)) {
+            return;
+        }
+        int dst = relY >= 0 ? relY : 0;
+        int srcOff = relY >= 0 ? 0 : -relY;
+        int runH = Math.min(this.h - dst, Math.min(srcH, this.h - relY) - srcOff);
+        int[] dstBits = this.bits;
+        int[] srcBits = src.getBits();
         if (relX < 0) {
-            relX = -relX;
+            int shift = -relX;
             while (runH-- > 0) {
-                int n = dst++;
-                this.bits[n] = this.bits[n] & ~(src.getBits()[srcOff++] >>> relX);
+                dstBits[dst++] &= ~(srcBits[srcOff++] >>> shift);
             }
         } else {
             while (runH-- > 0) {
-                int n = dst++;
-                this.bits[n] = this.bits[n] & ~(src.getBits()[srcOff++] << relX);
+                dstBits[dst++] &= ~(srcBits[srcOff++] << relX);
             }
         }
         this.touched = true;
     }
 
+    /**
+     * @author WorldFlow
+     * @reason Zero-alloc local scratch variables replacing racing static fields + hoisted array refs.
+     */
     @Overwrite
     public void BlitAnd(int relX, int relY, SimpleBitmap src) {
-        int[] s = worldflow$prep(relX, relY, src);
-        if (s == null) return;
-        int dst = s[0], srcOff = s[1], runH = s[2];
+        int srcW = src.getW();
+        int srcH = src.getH();
+        if (relX <= -srcW || relX >= this.w || relY <= -srcH || relY >= this.h
+                || (!this.touched && !src.touched)) {
+            return;
+        }
+        int dst = relY >= 0 ? relY : 0;
+        int srcOff = relY >= 0 ? 0 : -relY;
+        int runH = Math.min(this.h - dst, Math.min(srcH, this.h - relY) - srcOff);
+        int[] dstBits = this.bits;
+        int[] srcBits = src.getBits();
         if (relX < 0) {
-            relX = -relX;
+            int shift = -relX;
             while (runH-- > 0) {
-                int n = dst++;
-                this.bits[n] = this.bits[n] & src.getBits()[srcOff++] >>> relX;
+                dstBits[dst++] &= srcBits[srcOff++] >>> shift;
             }
         } else {
             while (runH-- > 0) {
-                int n = dst++;
-                this.bits[n] = this.bits[n] & src.getBits()[srcOff++] << relX;
+                dstBits[dst++] &= ~(srcBits[srcOff++] << relX);
             }
         }
         this.touched = true;

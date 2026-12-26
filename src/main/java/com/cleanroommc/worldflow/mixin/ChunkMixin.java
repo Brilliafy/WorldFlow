@@ -39,6 +39,18 @@ public abstract class ChunkMixin implements IWorldFlowChunk {
     private IWorldFlowChunk.GenPath worldflow$genPath = IWorldFlowChunk.GenPath.UNKNOWN;
     @org.spongepowered.asm.mixin.Unique
     private volatile boolean worldflow$published = false;
+    @org.spongepowered.asm.mixin.Unique
+    private volatile boolean worldflow$packetDirty = false;
+
+    @Override
+    public boolean worldflow$isPacketDirty() {
+        return this.worldflow$packetDirty;
+    }
+
+    @Override
+    public void worldflow$setPacketDirty(boolean dirty) {
+        this.worldflow$packetDirty = dirty;
+    }
 
     @Override
     public IWorldFlowChunk.GenPath worldflow$getGenPath() {
@@ -61,12 +73,19 @@ public abstract class ChunkMixin implements IWorldFlowChunk {
     }
 
     @org.spongepowered.asm.mixin.Unique
-    private final java.util.concurrent.locks.ReentrantLock worldflow$writeLock =
+    private volatile java.util.concurrent.locks.ReentrantLock worldflow$writeLock =
             new java.util.concurrent.locks.ReentrantLock();
 
     @Override
     public java.util.concurrent.locks.ReentrantLock worldflow$chunkLock() {
         return this.worldflow$writeLock;
+    }
+
+    @Override
+    public void worldflow$setChunkLock(java.util.concurrent.locks.ReentrantLock lock) {
+        if (lock != null) {
+            this.worldflow$writeLock = lock;
+        }
     }
 
     @Shadow
@@ -80,6 +99,49 @@ public abstract class ChunkMixin implements IWorldFlowChunk {
     @Shadow
     @Final
     private World world;
+
+    @Shadow
+    @Final
+    private int[] heightMap;
+
+    @Shadow
+    @Final
+    private int[] precipitationHeightMap;
+
+    @Shadow
+    private int heightMapMinimum;
+
+    @Shadow
+    private boolean ticked;
+
+    @Override
+    public void worldflow$setTicked(boolean ticked) {
+        this.ticked = ticked;
+    }
+
+    @Override
+    public void worldflow$updateHeightMapColumn(int localX, int localZ) {
+        Chunk self = (Chunk) (Object) this;
+        int wx = (self.x << 4) + localX;
+        int wz = (self.z << 4) + localZ;
+        int top = self.getTopFilledSegment() + 16;
+        int height = 0;
+        net.minecraft.util.math.BlockPos.MutableBlockPos pos = new net.minecraft.util.math.BlockPos.MutableBlockPos(wx, 0, wz);
+        for (int y = top; y > 0; --y) {
+            pos.setPos(wx, y - 1, wz);
+            if (self.getBlockLightOpacity(pos) != 0) {
+                height = y;
+                break;
+            }
+        }
+        int idx = (localZ << 4) | localX;
+        this.heightMap[idx] = height;
+        this.precipitationHeightMap[idx] = -999;
+        if (height < this.heightMapMinimum) {
+            this.heightMapMinimum = height;
+        }
+        self.markDirty();
+    }
 
     @Inject(method = "removeTileEntity(Lnet/minecraft/util/math/BlockPos;)V", at = @At("HEAD"), cancellable = true)
     private void worldflow$onRemoveTileEntity(net.minecraft.util.math.BlockPos pos, CallbackInfo ci) {
@@ -151,6 +213,33 @@ public abstract class ChunkMixin implements IWorldFlowChunk {
                     com.cleanroommc.worldflow.pipeline.PublishManager.INSTANCE.enqueueTileEntityPurge(ws, pos);
                 }
             }
+        }
+    }
+
+    @org.spongepowered.asm.mixin.injection.Redirect(
+            method = "enqueueRelightChecks",
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/world/World;getBlockState(Lnet/minecraft/util/math/BlockPos;)Lnet/minecraft/block/state/IBlockState;"
+            )
+    )
+    private net.minecraft.block.state.IBlockState worldflow$skipUnloadedRelightCheck(
+            World world, net.minecraft.util.math.BlockPos pos) {
+        if (!world.isRemote && world instanceof WorldServer) {
+            Chunk loaded = ((WorldServer) world).getChunkProvider().getLoadedChunk(pos.getX() >> 4, pos.getZ() >> 4);
+            if (loaded == null) {
+                return net.minecraft.init.Blocks.AIR.getDefaultState();
+            }
+            return loaded.getBlockState(pos);
+        }
+        return world.getBlockState(pos);
+    }
+
+    @Inject(method = "onUnload", at = @At("HEAD"))
+    private void worldflow$flushStagedBeforeUnload(CallbackInfo ci) {
+        Chunk self = (Chunk) (Object) this;
+        if (!this.world.isRemote && this.world instanceof WorldServer) {
+            CascadeBlockBuffer.INSTANCE.flushChunkBlocksOnly((WorldServer) this.world, self);
         }
     }
 

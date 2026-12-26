@@ -2,6 +2,11 @@ package com.cleanroommc.worldflow.pregen;
 
 import com.cleanroommc.worldflow.WorldFlow;
 import com.cleanroommc.worldflow.config.ModConfig;
+import com.cleanroommc.worldflow.pipeline.ChunkStatus;
+import com.cleanroommc.worldflow.pipeline.GenerationPriority;
+import com.cleanroommc.worldflow.pipeline.GenerationScheduler;
+import com.cleanroommc.worldflow.pipeline.GenerationWorkerPool;
+import net.minecraft.util.math.ChunkPos;
 import net.minecraft.entity.player.EntityPlayer;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.util.math.MathHelper;
@@ -19,6 +24,8 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Gentle, budgeted background pre-generation.
@@ -57,6 +64,7 @@ public class PregeneratorEngine {
 
     private static int idleTicksCounter;
     private static final Map<UUID, double[]> lastPos = new HashMap<>();
+    private static final AtomicInteger PARALLEL_PENDING = new AtomicInteger(0);
 
     // stats
     public static volatile long generatedTotal;
@@ -121,9 +129,12 @@ public class PregeneratorEngine {
             return;
         }
 
-        ticksSinceGen++;
-        if (ticksSinceGen < ModConfig.PREGENERATOR.intervalTicks) {
-            return;
+        boolean parallel = ModConfig.CONCURRENCY != null && ModConfig.CONCURRENCY.enableParallelGeneration;
+        if (!parallel) {
+            ticksSinceGen++;
+            if (ticksSinceGen < ModConfig.PREGENERATOR.intervalTicks) {
+                return;
+            }
         }
 
         WorldServer world = worlds.get(Math.floorMod(worldPass, worlds.size()));
@@ -137,6 +148,11 @@ public class PregeneratorEngine {
         int centerZ = MathHelper.floor(anchor.posZ) >> 4;
 
         ensureSpiral();
+
+        if (parallel) {
+            processParallel(world, centerX, centerZ);
+            return;
+        }
 
         int checks = Math.max(1, ModConfig.PREGENERATOR.maxChecksPerTick);
         while (checks-- > 0) {
@@ -156,6 +172,72 @@ public class PregeneratorEngine {
                 ticksSinceGen = 0;
                 return;
             }
+        }
+    }
+
+
+    /**
+     * Parallel pre-generation: tops up a wavefront batch of PREGENERATOR requests through
+     * the shared GenerationScheduler instead of calling provider.provideChunk() on the
+     * server tick thread. Publishing/unloading stays batched on the main thread.
+     */
+    private static void processParallel(WorldServer world, int centerX, int centerZ) {
+        int batchTarget = Math.max(8, Math.min(512, GenerationWorkerPool.getMaxTotalWorkers() * 4));
+        int pending = PARALLEL_PENDING.get();
+        if (pending >= batchTarget) {
+            return;
+        }
+        int budget = Math.min(batchTarget - pending, Math.max(32, batchTarget));
+        GenerationScheduler scheduler = GenerationScheduler.getInstance();
+        ChunkProviderServer provider = world.getChunkProvider();
+        int submitted = 0;
+        while (budget-- > 0 && spiralIndex < spiralDx.length) {
+            int x = centerX + spiralDx[spiralIndex];
+            int z = centerZ + spiralDz[spiralIndex];
+            spiralIndex++;
+            if (provider.getLoadedChunk(x, z) != null) {
+                continue;
+            }
+            if (provider.chunkLoader instanceof AnvilChunkLoader
+                    && ((AnvilChunkLoader) provider.chunkLoader).isChunkGeneratedAt(x, z)) {
+                continue;
+            }
+            int dim = world.provider != null ? world.provider.getDimension() : 0;
+            long key = ChunkPos.asLong(x, z);
+            if (scheduler.getInFlight(dim, key) != null || scheduler.getPendingRequest(dim, key) != null) {
+                continue;
+            }
+            CompletableFuture<Chunk> future = scheduler.requestChunk(
+                    world, x, z, ChunkStatus.FULL, GenerationPriority.PREGENERATOR);
+            if (future == null) {
+                continue;
+            }
+            PARALLEL_PENDING.incrementAndGet();
+            final int fx = x;
+            final int fz = z;
+            com.cleanroommc.worldflow.debug.WorldFlowTrace.log("PREGEN_QUEUE", "dim", world.provider.getDimension(),
+                    "x", x, "z", z, "pending", PARALLEL_PENDING.get());
+            future.whenComplete((chunk, err) -> {
+                PARALLEL_PENDING.decrementAndGet();
+                com.cleanroommc.worldflow.debug.WorldFlowTrace.log("PREGEN_COMPLETE", "dim", world.provider.getDimension(),
+                        "x", fx, "z", fz, "ok", err == null && chunk != null, "err", err);
+                if (err == null && chunk != null) {
+                    generatedTotal++;
+                    lastGeneratedWorldTime = world.getTotalWorldTime();
+                    if (ModConfig.PREGENERATOR.debugLogging) {
+                        WorldFlow.LOGGER.info("[SmartPregenerator] Queued parallel pre-generation of chunk [{}, {}]",
+                                fx, fz);
+                    }
+                }
+            });
+            submitted++;
+        }
+        if (spiralIndex >= spiralDx.length) {
+            spiralIndex = 0;
+            worldPass++;
+            cooldownTicks = Math.max(0, ModConfig.PREGENERATOR.emptyPassCooldownTicks);
+        } else if (submitted > 0) {
+            ticksSinceGen = 0;
         }
     }
 
@@ -267,6 +349,7 @@ public class PregeneratorEngine {
         builtInner = -1;
         spiralDx = new int[0];
         spiralDz = new int[0];
+        PARALLEL_PENDING.set(0);
     }
 
     public static int getSpiralIndex() {

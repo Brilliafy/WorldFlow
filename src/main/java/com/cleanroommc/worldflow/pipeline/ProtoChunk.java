@@ -33,6 +33,99 @@ public class ProtoChunk {
     private final AtomicReference<ChunkStatus> status = new AtomicReference<>(ChunkStatus.EMPTY);
     private volatile Chunk underlyingChunk;
 
+    /**
+     * Sparse Last-Writer-Wins (LWW) precedence table for cross-chunk writes only.
+     * Lazy-allocated (zero overhead for interior-only chunks) and cleared on publish.
+     * Maps packed local voxel index ((y << 8) | ((z & 15) << 4) | (x & 15)) to
+     * [sourceCanonicalRank, writeSeq].
+     */
+    private java.util.HashMap<Integer, long[]> crossChunkWinners;
+
+    public void clearCrossChunkWinners() {
+        java.util.concurrent.locks.ReentrantLock lock = lockOf();
+        lock.lock();
+        try {
+            this.crossChunkWinners = null;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /**
+     * Canonical LWW cross-chunk write: independent of worker completion order or
+     * approach direction. If a strictly higher {@code (sourceCanonicalRank, writeSeq)}
+     * already wrote this voxel, the stale write is ignored cleanly.
+     */
+    public boolean setCrossChunkBlockState(BlockPos pos, IBlockState state,
+                                           net.minecraft.nbt.NBTTagCompound teNbt,
+                                           long sourceCanonicalRank, long writeSeq) {
+        if (pos.getY() < 0 || pos.getY() >= 256 || state == null) {
+            return false;
+        }
+        Chunk live = this.underlyingChunk;
+        if (worldflow$published(live)) {
+            stageBlockWrite(pos, state, teNbt, "PublishedCrossChunkWrite");
+            return true;
+        }
+        java.util.concurrent.locks.ReentrantLock lock = lockOf();
+        lock.lock();
+        try {
+            live = this.underlyingChunk;
+            if (worldflow$published(live)) {
+                if (!state.getBlock().hasTileEntity(state) && live.getBlockState(pos) == state) {
+                    if (!com.cleanroommc.worldflow.pipeline.isolation.ThreadLocalWorldView.hasStagedOverlayFor(pos)) {
+                        return true;
+                    }
+                    com.cleanroommc.worldflow.debug.DtForensics.noteRevertBypass(pos, state);
+                }
+                stageBlockWrite(pos, state, teNbt, "PublishedCrossChunkWrite");
+                return true;
+            }
+            int voxelKey = (pos.getY() << 8) | ((pos.getZ() & 15) << 4) | (pos.getX() & 15);
+            if (this.crossChunkWinners == null) {
+                this.crossChunkWinners = new java.util.HashMap<>(32);
+            }
+            long[] prev = this.crossChunkWinners.get(voxelKey);
+            boolean allowDtUpgrade = false;
+            if (prev != null && !CanonicalOrder.wins(sourceCanonicalRank, writeSeq, prev[0], prev[1])) {
+                // Allow DynamicTrees BlockBranch thickness upgrades (e.g. radius 1 -> 8) over
+                // non-solid blocks or thinner same-block branches so a higher-canonical-rank
+                // neighbor cannot silently clip a crossing tree's trunk during NodeInflator.
+                if (com.cleanroommc.worldflow.debug.DtForensics.isInsideJoCode()
+                        && live != null
+                        && com.cleanroommc.worldflow.debug.DtForensics.isDtBranchState(state)) {
+                    IBlockState existing = live.getBlockState(pos);
+                    if (existing.getBlock() == state.getBlock()) {
+                        allowDtUpgrade = state.getBlock().getMetaFromState(state)
+                                > existing.getBlock().getMetaFromState(existing);
+                    } else {
+                        allowDtUpgrade = existing.getMaterial().isReplaceable()
+                                || existing.getBlock().isLeaves(existing, this.world, pos);
+                    }
+                }
+                if (!allowDtUpgrade) {
+                    int dim = (this.world != null && this.world.provider != null) ? this.world.provider.getDimension() : 0;
+                    com.cleanroommc.worldflow.debug.DtForensics.noteLwwDrop(
+                            dim, pos, state, sourceCanonicalRank, writeSeq, prev[0], prev[1]);
+                    return false;
+                }
+                com.cleanroommc.worldflow.debug.DtForensics.DT_LWW_BRANCH_UPGRADES.incrementAndGet();
+            }
+            boolean applied = applyBlockWrite(pos, state, teNbt);
+            if (applied && !allowDtUpgrade) {
+                if (prev != null) {
+                    prev[0] = sourceCanonicalRank;
+                    prev[1] = writeSeq;
+                } else {
+                    this.crossChunkWinners.put(voxelKey, new long[]{sourceCanonicalRank, writeSeq});
+                }
+            }
+            return applied;
+        } finally {
+            lock.unlock();
+        }
+    }
+
     public ProtoChunk(WorldServer world, int x, int z) {
         this.world = world;
         this.x = x;
@@ -81,11 +174,31 @@ public class ProtoChunk {
         this.ownerThread = thread;
     }
 
+    public void clearOwnerThread(Thread expected) {
+        if (this.ownerThread == expected) {
+            this.ownerThread = null;
+        }
+    }
+
     private boolean ownedByCurrentThread() {
         return this.ownerThread == Thread.currentThread();
     }
 
     private final ReentrantLock chunkLock = new ReentrantLock();
+    private final java.util.concurrent.atomic.AtomicLong chunkVersion = new java.util.concurrent.atomic.AtomicLong();
+    private final java.util.concurrent.atomic.AtomicInteger writeDepth = new java.util.concurrent.atomic.AtomicInteger();
+
+    private void beginWrite() {
+        if (this.writeDepth.getAndIncrement() == 0) {
+            this.chunkVersion.incrementAndGet();
+        }
+    }
+
+    private void endWrite() {
+        if (this.writeDepth.decrementAndGet() == 0) {
+            this.chunkVersion.incrementAndGet();
+        }
+    }
 
     /**
      * One lock per underlying {@link Chunk}, not per ProtoChunk wrapper. A chunk can be
@@ -141,25 +254,51 @@ public class ProtoChunk {
         java.util.concurrent.locks.ReentrantLock lock = lockOf();
         lock.lock();
         try {
-            this.underlyingChunk = new Chunk(this.world, this.x, this.z);
+            Chunk fresh = new Chunk(this.world, this.x, this.z);
+            if (fresh instanceof com.cleanroommc.worldflow.pipeline.IWorldFlowChunk) {
+                ((com.cleanroommc.worldflow.pipeline.IWorldFlowChunk) fresh).worldflow$setChunkLock(lock);
+            }
+            this.underlyingChunk = fresh;
             this.status.set(ChunkStatus.EMPTY);
             this.biomesFilled = false;
             this.ownerThread = null;
+            this.crossChunkWinners = null;
+            this.writeDepth.set(0);
+            if ((this.chunkVersion.get() & 1L) != 0L) {
+                this.chunkVersion.incrementAndGet();
+            }
         } finally {
             lock.unlock();
         }
     }
 
     public void setUnderlyingChunk(Chunk chunk) {
-        if (chunk != null) {
-            java.util.concurrent.locks.ReentrantLock lock = lockOf();
-            lock.lock();
-            try {
-                this.underlyingChunk = chunk;
-            } finally {
-                lock.unlock();
-            }
+        if (chunk == null) {
+            return;
         }
+        java.util.concurrent.locks.ReentrantLock lock = lockOf();
+        lock.lock();
+        try {
+            Chunk old = this.underlyingChunk;
+            if (old != chunk && !worldflow$published(chunk)
+                    && chunk instanceof com.cleanroommc.worldflow.pipeline.IWorldFlowChunk) {
+                // Keep one stable lock for this logical private chunk slot across replacement.
+                // Never mutate the lock of an already-published/live chunk.
+                ((com.cleanroommc.worldflow.pipeline.IWorldFlowChunk) chunk).worldflow$setChunkLock(lock);
+            }
+            this.underlyingChunk = chunk;
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    public boolean isPublished() {
+        return worldflow$published(this.underlyingChunk);
+    }
+
+    private static boolean worldflow$published(Chunk chunk) {
+        return chunk instanceof com.cleanroommc.worldflow.pipeline.IWorldFlowChunk
+                && ((com.cleanroommc.worldflow.pipeline.IWorldFlowChunk) chunk).worldflow$isPublished();
     }
 
     public IBlockState getBlockState(BlockPos pos) {
@@ -175,11 +314,61 @@ public class ProtoChunk {
         if (y < 0 || y >= 256) {
             return Blocks.AIR.getDefaultState();
         }
-        Chunk chunk = this.underlyingChunk;
-        if (chunk == null) {
-            return Blocks.AIR.getDefaultState();
+        Chunk current = this.underlyingChunk;
+        if (current != null && !worldflow$published(current)) {
+            // Optimistic seqlock read: writers bracket mutations with chunkVersion increments
+            // (under the chunk lock). A stable even version proves no writer was mid-mutation.
+            for (int attempt = 0; attempt < 2; attempt++) {
+                long v = this.chunkVersion.get();
+                if ((v & 1L) != 0L) {
+                    break;
+                }
+                try {
+                    IBlockState state = current.getBlockState(worldX & 15, y, worldZ & 15);
+                    if (this.chunkVersion.get() == v && this.underlyingChunk == current) {
+                        return state;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
         }
-        return chunk.getBlockState(worldX & 15, y, worldZ & 15);
+        java.util.concurrent.locks.ReentrantLock lock = lockOf();
+        lock.lock();
+        try {
+            Chunk chunk = this.underlyingChunk;
+            if (chunk == null) {
+                return Blocks.AIR.getDefaultState();
+            }
+            return chunk.getBlockState(worldX & 15, y, worldZ & 15);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Optimistic height-map read for worker-side non-published chunks. */
+    public int getHeightValueFast(int localX, int localZ) {
+        Chunk current = this.underlyingChunk;
+        if (current != null && !worldflow$published(current)) {
+            for (int attempt = 0; attempt < 2; attempt++) {
+                long v = this.chunkVersion.get();
+                if ((v & 1L) != 0L) break;
+                try {
+                    int h = current.getHeightValue(localX, localZ);
+                    if (this.chunkVersion.get() == v && this.underlyingChunk == current) {
+                        return h;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        java.util.concurrent.locks.ReentrantLock lock = lockOf();
+        lock.lock();
+        try {
+            Chunk chunk = this.underlyingChunk;
+            return chunk != null ? chunk.getHeightValue(localX, localZ) : 0;
+        } finally {
+            lock.unlock();
+        }
     }
 
     public boolean setBlockState(BlockPos pos, IBlockState state) {
@@ -196,38 +385,49 @@ public class ProtoChunk {
         if (pos.getY() < 0 || pos.getY() >= 256 || state == null) {
             return false;
         }
-        // Once a chunk is published it is part of the live world and the server thread
-        // iterates its tile-entity map (NuclearCraft does this every world tick). Writing
-        // into it from a feature worker corrupts that HashMap, so such writes are staged
-        // and flushed by the main thread at a safe point instead.
         Chunk live = this.underlyingChunk;
-        if (live instanceof com.cleanroommc.worldflow.pipeline.IWorldFlowChunk
-                && ((com.cleanroommc.worldflow.pipeline.IWorldFlowChunk) live).worldflow$isPublished()) {
+        if (worldflow$published(live)) {
+            java.util.concurrent.locks.ReentrantLock pubLock = lockOf();
+            pubLock.lock();
+            try {
+                if (this.underlyingChunk != null && !state.getBlock().hasTileEntity(state)
+                        && this.underlyingChunk.getBlockState(pos) == state) {
+                    if (!com.cleanroommc.worldflow.pipeline.isolation.ThreadLocalWorldView.hasStagedOverlayFor(pos)) {
+                        return true;
+                    }
+                    com.cleanroommc.worldflow.debug.DtForensics.noteRevertBypass(pos, state);
+                }
+            } finally {
+                pubLock.unlock();
+            }
             stageBlockWrite(pos, state, teNbt, "PublishedCrossChunkWrite");
             return true;
         }
-        // Always take the chunk lock, including for the owning worker: cross-chunk
-        // writers (Quark stone gen, structures) can target a chunk that its owner is
-        // decorating. The owner's old lock-free fast path raced those writers on the
-        // block-state palette. ReentrantLock keeps owner re-entry working.
+        if (ownedByCurrentThread() && live != null) {
+            // The active stage worker is the exclusive owner of its center chunk:
+            // same-phase stride centers are never inside each other's 3x3 stencil and
+            // later-phase chunks only start after this chunk's decoration completes.
+            return applyBlockWrite(pos, state, teNbt);
+        }
         java.util.concurrent.locks.ReentrantLock lock = lockOf();
-        boolean acquired = false;
+        lock.lock();
         try {
-            acquired = lock.tryLock(50, TimeUnit.MILLISECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-        if (acquired) {
-            try {
-                return applyBlockWrite(pos, state, teNbt);
-            } finally {
-                lock.unlock();
+            live = this.underlyingChunk;
+            // Re-check under the lock: PublishManager flips published while holding this lock.
+            if (worldflow$published(live)) {
+                if (!state.getBlock().hasTileEntity(state) && live.getBlockState(pos) == state) {
+                    if (!com.cleanroommc.worldflow.pipeline.isolation.ThreadLocalWorldView.hasStagedOverlayFor(pos)) {
+                        return true;
+                    }
+                    com.cleanroommc.worldflow.debug.DtForensics.noteRevertBypass(pos, state);
+                }
+                stageBlockWrite(pos, state, teNbt, "PublishedCrossChunkWrite");
+                return true;
             }
+            return applyBlockWrite(pos, state, teNbt);
+        } finally {
+            lock.unlock();
         }
-        // Deadlock prevention (e.g. cross-chunk cycle between adjacent workers):
-        // fall back to staging for a deterministic main-thread flush.
-        stageBlockWrite(pos, state, teNbt, "ContendedCrossChunkLock");
-        return true;
     }
 
     private boolean applyBlockWrite(BlockPos pos, IBlockState state, net.minecraft.nbt.NBTTagCompound teNbt) {
@@ -235,8 +435,13 @@ public class ProtoChunk {
         if (chunk == null) {
             return false;
         }
+        beginWrite();
+        try {
         IBlockState oldState = chunk.setBlockState(pos, state);
         if (oldState != null) {
+            if (chunk instanceof IWorldFlowChunk) {
+                ((IWorldFlowChunk) chunk).worldflow$setPacketDirty(true);
+            }
             updateTileEntity(chunk, pos, oldState, state);
             if (teNbt != null) {
                 net.minecraft.tileentity.TileEntity te = chunk.getTileEntity(pos, Chunk.EnumCreateEntityType.CHECK);
@@ -254,6 +459,9 @@ public class ProtoChunk {
             }
         }
         return oldState != null;
+        } finally {
+            endWrite();
+        }
     }
 
     /**
@@ -267,6 +475,11 @@ public class ProtoChunk {
      * palette concurrently with a cross-chunk writer.
      */
     public int flushStagedBlocks(net.minecraft.world.WorldServer world) {
+        return flushStagedBlocksBefore(world, Long.MAX_VALUE);
+    }
+
+    /** Applies only staged writes whose source request order is older than the limit. */
+    public int flushStagedBlocksBefore(net.minecraft.world.WorldServer world, long maxSourceOrderExclusive) {
         java.util.concurrent.locks.ReentrantLock lock = lockOf();
         lock.lock();
         try {
@@ -274,7 +487,12 @@ public class ProtoChunk {
             if (chunk == null) {
                 return 0;
             }
-            return CascadeBlockBuffer.INSTANCE.flushChunkBlocksOnly(world, chunk);
+            beginWrite();
+            try {
+                return CascadeBlockBuffer.INSTANCE.flushChunkBlocksOnlyBefore(world, chunk, maxSourceOrderExclusive);
+            } finally {
+                endWrite();
+            }
         } finally {
             lock.unlock();
         }
@@ -304,29 +522,15 @@ public class ProtoChunk {
             CascadeBlockBuffer.INSTANCE.stageTileEntity(this.world, pos, null);
         }
         CascadeBlockBuffer.INSTANCE.stageBlock(this.world, pos, state, teNbt, reason);
+        com.cleanroommc.worldflow.pipeline.isolation.ThreadLocalWorldView.recordStagedOverlay(pos, state);
+        com.cleanroommc.worldflow.debug.DtForensics.PUB_CROSS_CHUNK_WRITES.incrementAndGet();
+        com.cleanroommc.worldflow.debug.DtForensics.noteStageWrite(pos, state, reason);
     }
 
     public Biome getBiome(BlockPos pos, BiomeProvider provider) {
         java.util.concurrent.locks.ReentrantLock lock = lockOf();
-        boolean acquired = false;
+        lock.lock();
         try {
-            acquired = lock.tryLock(50, TimeUnit.MILLISECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-        if (acquired) {
-            try {
-                Chunk chunk = this.underlyingChunk;
-                if (chunk != null) {
-                    Biome b = chunk.getBiome(pos, provider);
-                    if (b != null) return b;
-                }
-                Biome b = provider != null ? provider.getBiome(pos) : null;
-                return b != null ? b : net.minecraft.init.Biomes.PLAINS;
-            } finally {
-                lock.unlock();
-            }
-        } else {
             Chunk chunk = this.underlyingChunk;
             if (chunk != null) {
                 Biome b = chunk.getBiome(pos, provider);
@@ -334,30 +538,19 @@ public class ProtoChunk {
             }
             Biome b = provider != null ? provider.getBiome(pos) : null;
             return b != null ? b : net.minecraft.init.Biomes.PLAINS;
+        } finally {
+            lock.unlock();
         }
     }
 
     public int getHeight(BlockPos pos) {
         java.util.concurrent.locks.ReentrantLock lock = lockOf();
-        boolean acquired = false;
+        lock.lock();
         try {
-            acquired = lock.tryLock(50, TimeUnit.MILLISECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-        if (acquired) {
-            try {
-                Chunk chunk = this.underlyingChunk;
-                if (chunk != null) {
-                    return chunk.getHeight(pos);
-                }
-                return 64;
-            } finally {
-                lock.unlock();
-            }
-        } else {
             Chunk chunk = this.underlyingChunk;
             return chunk != null ? chunk.getHeight(pos) : 64;
+        } finally {
+            lock.unlock();
         }
     }
 
@@ -390,33 +583,24 @@ public class ProtoChunk {
 
     public TileEntity getTileEntity(BlockPos pos) {
         java.util.concurrent.locks.ReentrantLock lock = lockOf();
-        boolean acquired = false;
+        lock.lock();
         try {
-            acquired = lock.tryLock(50, TimeUnit.MILLISECONDS);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-        }
-        if (acquired) {
-            try {
-                Chunk chunk = this.underlyingChunk;
-                if (chunk != null) {
-                    return chunk.getTileEntity(pos, Chunk.EnumCreateEntityType.CHECK);
-                }
-                return null;
-            } finally {
-                lock.unlock();
-            }
-        } else {
             Chunk chunk = this.underlyingChunk;
             return chunk != null ? chunk.getTileEntity(pos, Chunk.EnumCreateEntityType.CHECK) : null;
+        } finally {
+            lock.unlock();
         }
     }
 
     public void addTileEntity(BlockPos pos, TileEntity tileEntity) {
-        if (tileEntity != null) {
+        if (tileEntity == null) {
+            return;
+        }
+        java.util.concurrent.locks.ReentrantLock lock = lockOf();
+        lock.lock();
+        try {
             Chunk live = this.underlyingChunk;
-            if (live instanceof com.cleanroommc.worldflow.pipeline.IWorldFlowChunk
-                    && ((com.cleanroommc.worldflow.pipeline.IWorldFlowChunk) live).worldflow$isPublished()) {
+            if (worldflow$published(live)) {
                 CascadeBlockBuffer.INSTANCE.stageTileEntity(this.world, pos, tileEntity);
                 return;
             }
@@ -427,49 +611,32 @@ public class ProtoChunk {
                 com.cleanroommc.worldflow.pipeline.GenerationScheduler.getInstance().guardsBlockedCount.incrementAndGet();
                 return;
             }
-            java.util.concurrent.locks.ReentrantLock lock = lockOf();
-            boolean acquired = false;
-            try {
-                acquired = lock.tryLock(50, TimeUnit.MILLISECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-            if (acquired) {
+            if (live != null) {
+                beginWrite();
                 try {
-                    Chunk chunk = this.underlyingChunk;
-                    if (chunk != null) {
-                        chunk.addTileEntity(pos, tileEntity);
-                    }
+                    live.addTileEntity(pos, tileEntity);
                 } finally {
-                    lock.unlock();
+                    endWrite();
                 }
-            } else {
-                net.minecraft.nbt.NBTTagCompound nbt = new net.minecraft.nbt.NBTTagCompound();
-                tileEntity.writeToNBT(nbt);
-                CascadeBlockBuffer.INSTANCE.stageBlock(this.world, pos, state, nbt, "ContendedTileEntityLock");
             }
+        } finally {
+            lock.unlock();
         }
     }
 
     public void addEntity(Entity entity) {
-        if (entity != null) {
-            java.util.concurrent.locks.ReentrantLock lock = lockOf();
-            boolean acquired = false;
-            try {
-                acquired = lock.tryLock(50, TimeUnit.MILLISECONDS);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+        if (entity == null) {
+            return;
+        }
+        java.util.concurrent.locks.ReentrantLock lock = lockOf();
+        lock.lock();
+        try {
+            Chunk chunk = this.underlyingChunk;
+            if (chunk != null) {
+                chunk.addEntity(entity);
             }
-            if (acquired) {
-                try {
-                    Chunk chunk = this.underlyingChunk;
-                    if (chunk != null) {
-                        chunk.addEntity(entity);
-                    }
-                } finally {
-                    lock.unlock();
-                }
-            }
+        } finally {
+            lock.unlock();
         }
     }
 
@@ -479,9 +646,20 @@ public class ProtoChunk {
     }
 
     public void setTerrainPopulated(boolean populated) {
-        Chunk chunk = this.underlyingChunk;
-        if (chunk != null) {
-            chunk.setTerrainPopulated(populated);
+        java.util.concurrent.locks.ReentrantLock lock = lockOf();
+        lock.lock();
+        try {
+            Chunk chunk = this.underlyingChunk;
+            if (chunk != null) {
+                beginWrite();
+                try {
+                    chunk.setTerrainPopulated(populated);
+                } finally {
+                    endWrite();
+                }
+            }
+        } finally {
+            lock.unlock();
         }
     }
 
@@ -491,9 +669,20 @@ public class ProtoChunk {
     }
 
     public void setLightPopulated(boolean lightPopulated) {
-        Chunk chunk = this.underlyingChunk;
-        if (chunk != null) {
-            chunk.setLightPopulated(lightPopulated);
+        java.util.concurrent.locks.ReentrantLock lock = lockOf();
+        lock.lock();
+        try {
+            Chunk chunk = this.underlyingChunk;
+            if (chunk != null) {
+                beginWrite();
+                try {
+                    chunk.setLightPopulated(lightPopulated);
+                } finally {
+                    endWrite();
+                }
+            }
+        } finally {
+            lock.unlock();
         }
     }
 }
