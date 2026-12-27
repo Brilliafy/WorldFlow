@@ -22,7 +22,7 @@ public class WorldFlowLateMixinLoader implements ILateMixinLoader {
             } catch (Throwable ignored) {
             }
             if (!flow) {
-                String msg = "[WorldFlow] Stock OpenTerrainGenerator 9.7 detected. WorldFlow requires OTG: Flow Edition / OTG-Flow (v9.7.1V or newer). Remove stock OpenTerrainGenerator-1.12.2-v9.7.jar and install OTG-Flow-1.12.2-v9.7.1V.jar.";
+                String msg = "[WorldFlow] Stock OpenTerrainGenerator 9.7 detected. WorldFlow requires OTG: Flow Edition / OTG-Flow (v9.7.2V or newer). Remove stock OpenTerrainGenerator-1.12.2-v9.7.jar and install OTG-Flow-1.12.2-v9.7.2V.jar.";
                 com.cleanroommc.worldflow.WorldFlow.LOGGER.fatal(msg);
                 throw new IllegalStateException(msg);
             }

@@ -1,5 +1,15 @@
 # WorldFlow Changelog
 
+## v1.0.4 - Final Hiatus Release & Version Bump (2026-12-27)
+
+### Changed
+- Bumped version from `1.0.3` to `1.0.4` (`worldflow-1.0.4.jar`) and updated companion jar references to `chunkflow-1.0.2.jar` and `OTG-Flow-1.12.2-v9.7.2V.jar` to avoid conflicts with prior releases.
+- Enforced mutual hard dependencies across the Flow trio via acyclic Forge `required-after` ordering (`openterraingenerator` -> `chunkflow` -> `worldflow`) plus runtime `OTGFlow.isFlowEdition()` and `MissingModsException` checks.
+- Updated `README.md`, `curseforge.md`, `RELEASE.md`, and `WorldFlowLateMixinLoader` / `WorldFlow` messages with indefinite hiatus status, exclusive `RLCraft Dregora v1.2.0-beta-3.1` target, backup/experimental disclaimer, and restored full CurseForge layout.
+- Updated `gradle/scripts/dependencies.gradle` compileOnly path to `OTG-Flow-1.12.2-v9.7.2V.jar`.
+- Latest radial spawn-burst scheduler optimizations (`SpawnBurstCoordinator` monotonic scoring, `publishableSet` cleanup, priority-ordered `lightLane`/`baseLane`, `LongAdder` hot counters).
+- Verified with `model_check.py` (79 / 79 pass) and `verify_mixins.py` (148 mixin classes, 30 configs, 99 SRG refmap entries, 83 OTG-Flow ABI refs).
+
 ## v1.0.3 - Concurrency, Lighting, Six-Dimension & Pass 1-5 Update (2026-12-26)
 
 ### Release Defaults

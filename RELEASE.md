@@ -1,6 +1,6 @@
 # WorldFlow release notes and install
 
-> **Current release:** WorldFlow `1.0.3` paired with **`OTG-Flow-1.12.2-v9.7.1V.jar`** (with `v9.10` upstream bugfixes backported) and **`chunkflow-1.0.1.jar`**. See [README.md](README.md) and [CHANGELOG.md](CHANGELOG.md) for current architecture, full supported mod list, six-dimension verification (Overworld, Nether, The End, The Aether, The Underneath, Lost Cities), and Pass 5 metrics. The older parallel-plotter experimental notice below applies only to legacy `1.0.0`/`1.0.1` builds on stock OTG `9.7`.
+> **Current release:** WorldFlow `1.0.4` paired with **`OTG-Flow-1.12.2-v9.7.2V.jar`** (with `v9.10` upstream bugfixes backported) and **`chunkflow-1.0.2.jar`**. See [README.md](README.md) and [CHANGELOG.md](CHANGELOG.md) for current architecture, full supported mod list, six-dimension verification (Overworld, Nether, The End, The Aether, The Underneath, Lost Cities), and Pass 5 metrics. The older parallel-plotter experimental notice below applies only to legacy `1.0.0`/`1.0.1` builds on stock OTG `9.7`.
 
 WorldFlow 1.0.1 was the earlier legacy release.
 
