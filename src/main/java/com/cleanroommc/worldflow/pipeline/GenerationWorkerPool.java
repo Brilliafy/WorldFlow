@@ -10,6 +10,7 @@ import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.LongAdder;
 import java.util.function.IntSupplier;
 
 /**
@@ -99,14 +100,14 @@ public class GenerationWorkerPool {
      */
     public static final class StealingPool {
         private final PriorityBlockingQueue<PrioritizedTask>[] queues;
-        /** Lock-free 3-tier priority lanes: LIGHT > BASE > FEATURES shard queues. */
-        private final ConcurrentLinkedQueue<PrioritizedTask> lightLane = new ConcurrentLinkedQueue<>();
-        private final ConcurrentLinkedQueue<PrioritizedTask> baseLane = new ConcurrentLinkedQueue<>();
+        /** Priority-ordered 3-tier lanes: LIGHT > BASE > FEATURES shard queues. */
+        private final PriorityBlockingQueue<PrioritizedTask> lightLane = new PriorityBlockingQueue<>(64);
+        private final PriorityBlockingQueue<PrioritizedTask> baseLane = new PriorityBlockingQueue<>(64);
         private final AtomicInteger lightLaneQueued = new AtomicInteger(0);
         private final AtomicInteger baseLaneQueued = new AtomicInteger(0);
-        public final AtomicLong lightLanePopCount = new AtomicLong(0);
-        public final AtomicLong baseLanePopCount = new AtomicLong(0);
-        public final AtomicLong fastLanePopCount = new AtomicLong(0);
+        public final LongAdder lightLanePopCount = new LongAdder();
+        public final LongAdder baseLanePopCount = new LongAdder();
+        public final LongAdder fastLanePopCount = new LongAdder();
         private final int shardCount;
         private final WorkerThread[] workers;
         private final AtomicLong enqueueSeq = new AtomicLong(0L);
@@ -119,12 +120,12 @@ public class GenerationWorkerPool {
         private final AtomicBoolean terminated = new AtomicBoolean(false);
         private final AtomicInteger liveWorkers = new AtomicInteger(0);
         private final String namePrefix;
-        // Work-stealing & scheduler contention diagnostics
-        public final AtomicLong localPopCount = new AtomicLong();
-        public final AtomicLong stealCount = new AtomicLong();
+        // Work-stealing & scheduler contention diagnostics (LongAdder avoids cache-line bounce)
+        public final LongAdder localPopCount = new LongAdder();
+        public final LongAdder stealCount = new LongAdder();
         public final AtomicLong parkCount = new AtomicLong();
         public final AtomicLong wakeCount = new AtomicLong();
-        public final AtomicLong taskWaitNanos = new AtomicLong();
+        public final LongAdder taskWaitNanos = new LongAdder();
         public final AtomicLong maxTaskWaitNanos = new AtomicLong();
         public final AtomicLong wakeLockContendNanos = new AtomicLong();
 
@@ -183,9 +184,16 @@ public class GenerationWorkerPool {
 
         private int pickShard() {
             if (this.shardCount == 1) return 0;
-            // Power-of-two-choices across shards for low initial skew.
-            int i = (this.cursor.getAndIncrement() & 0x7FFFFFFF) % this.shardCount;
-            int j = (i + 1) % this.shardCount;
+            // Power-of-two choices across two decorrelated shards for lower queue skew.
+            int c = this.cursor.getAndIncrement();
+            int i = (c & 0x7FFFFFFF) % this.shardCount;
+            int mixed = c ^ (c >>> 16);
+            mixed *= 0x7FEB352D;
+            mixed ^= (mixed >>> 15);
+            int j = (mixed & 0x7FFFFFFF) % this.shardCount;
+            if (j == i) {
+                j = (i + 1) % this.shardCount;
+            }
             return this.queues[j].size() < this.queues[i].size() ? j : i;
         }
 
@@ -267,8 +275,8 @@ public class GenerationWorkerPool {
                 if (lt != null) {
                     this.lightLaneQueued.decrementAndGet();
                     this.queuedCount.decrementAndGet();
-                    this.lightLanePopCount.incrementAndGet();
-                    this.fastLanePopCount.incrementAndGet();
+                    this.lightLanePopCount.increment();
+                    this.fastLanePopCount.increment();
                     if (worker != null) worker.activeLane = "LIGHT";
                     return lt;
                 }
@@ -279,8 +287,8 @@ public class GenerationWorkerPool {
                 if (bt != null) {
                     this.baseLaneQueued.decrementAndGet();
                     this.queuedCount.decrementAndGet();
-                    this.baseLanePopCount.incrementAndGet();
-                    this.fastLanePopCount.incrementAndGet();
+                    this.baseLanePopCount.increment();
+                    this.fastLanePopCount.increment();
                     if (worker != null) worker.activeLane = "BASE";
                     return bt;
                 }
@@ -290,20 +298,20 @@ public class GenerationWorkerPool {
             PrioritizedTask t = this.queues[homeShard].poll();
             if (t != null) {
                 this.queuedCount.decrementAndGet();
-                this.localPopCount.incrementAndGet();
+                this.localPopCount.increment();
                 return t;
             }
             if (this.shardCount == 1) {
                 return null;
             }
-            // 2. Work-steal from neighboring shards (pick highest-priority head if multiple non-empty).
+            // 2. Work-steal from neighboring shards (compare cached priority without invoking suppliers).
             int bestShard = -1;
             int bestPrio = Integer.MIN_VALUE;
             for (int k = 1; k < this.shardCount; k++) {
                 int s = (homeShard + k) % this.shardCount;
                 PrioritizedTask head = this.queues[s].peek();
                 if (head != null) {
-                    int p = head.getPriority();
+                    int p = head.priority;
                     if (bestShard < 0 || p > bestPrio) {
                         bestShard = s;
                         bestPrio = p;
@@ -314,7 +322,7 @@ public class GenerationWorkerPool {
                 t = this.queues[bestShard].poll();
                 if (t != null) {
                     this.queuedCount.decrementAndGet();
-                    this.stealCount.incrementAndGet();
+                    this.stealCount.increment();
                     return t;
                 }
             }
@@ -324,7 +332,7 @@ public class GenerationWorkerPool {
                 t = this.queues[s].poll();
                 if (t != null) {
                     this.queuedCount.decrementAndGet();
-                    this.stealCount.incrementAndGet();
+                    this.stealCount.increment();
                     return t;
                 }
             }
@@ -380,7 +388,7 @@ public class GenerationWorkerPool {
                         if (task != null) {
                             long wait = System.nanoTime() - task.getSubmissionTimeNanos();
                             if (wait > 0L) {
-                                taskWaitNanos.addAndGet(wait);
+                                taskWaitNanos.add(wait);
                                 maxTaskWaitNanos.accumulateAndGet(wait, Math::max);
                             }
                             this.activeTaskStartNanos = System.nanoTime();
@@ -629,6 +637,10 @@ public class GenerationWorkerPool {
 
     public void executeLightLane(Runnable command, int priority) {
         submitLane(command, priority, null, 0);
+    }
+
+    public void executeLightLane(StatusHolder holder, Runnable command, int priority) {
+        submitLane(command, priority, holder != null ? holder::getPriorityScore : null, 0);
     }
 
     public void executeFastLane(StatusHolder holder, Runnable command) {

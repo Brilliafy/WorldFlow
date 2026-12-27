@@ -545,12 +545,12 @@ public final class WorldFlowTrace {
             double llwMax = com.cleanroommc.worldflow.pipeline.lighting.AlfheimThreadLocalLight.LIGHT_MAX_LOCK_WAIT_NANOS.get() / 1_000_000.0;
 
             int pShards = sp != null ? sp.getShardCount() : 0;
-            long pLocal = sp != null ? sp.localPopCount.get() : 0;
-            long pSteal = sp != null ? sp.stealCount.get() : 0;
+            long pLocal = sp != null ? sp.localPopCount.sum() : 0;
+            long pSteal = sp != null ? sp.stealCount.sum() : 0;
             long pPark = sp != null ? sp.parkCount.get() : 0;
             long pWake = sp != null ? sp.wakeCount.get() : 0;
             long pPops = Math.max(1L, pLocal + pSteal);
-            double pWaitAvg = sp != null ? sp.taskWaitNanos.get() / 1_000_000.0 / pPops : 0.0;
+            double pWaitAvg = sp != null ? sp.taskWaitNanos.sum() / 1_000_000.0 / pPops : 0.0;
             double pWaitMax = sp != null ? sp.maxTaskWaitNanos.get() / 1_000_000.0 : 0.0;
             double pWakeMs = sp != null ? sp.wakeLockContendNanos.get() / 1_000_000.0 : 0.0;
             String pShardQ = sp != null ? sp.getShardQueueSummary() : "[]";

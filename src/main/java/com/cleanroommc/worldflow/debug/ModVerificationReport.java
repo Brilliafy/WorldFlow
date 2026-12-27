@@ -201,11 +201,11 @@ public final class ModVerificationReport {
                     w.println("workerPool=shutdown serialFallback=" + StageExecutors.INSTANCE.serialFallbackTasks.get());
                 } else {
                     w.println("workerPool shards=" + sp.getShardCount()
-                            + " lightLane=" + sp.lightLanePopCount.get()
-                            + " baseLane=" + sp.baseLanePopCount.get()
-                            + " fastLane=" + sp.fastLanePopCount.get()
-                            + " local=" + sp.localPopCount.get()
-                            + " steal=" + sp.stealCount.get()
+                            + " lightLane=" + sp.lightLanePopCount.sum()
+                            + " baseLane=" + sp.baseLanePopCount.sum()
+                            + " fastLane=" + sp.fastLanePopCount.sum()
+                            + " local=" + sp.localPopCount.sum()
+                            + " steal=" + sp.stealCount.sum()
                             + " park=" + sp.parkCount.get()
                             + " wake=" + sp.wakeCount.get()
                             + " waitMaxMs=" + fmt(sp.maxTaskWaitNanos.get() / 1_000_000.0)

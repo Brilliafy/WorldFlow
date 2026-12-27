@@ -36,6 +36,7 @@ public class StatusHolder implements Comparable<StatusHolder> {
     private final java.util.concurrent.atomic.AtomicBoolean ownDecorationDone = new java.util.concurrent.atomic.AtomicBoolean(false);
     private volatile long ownDecorationDoneNanos = 0L;
     private final java.util.concurrent.atomic.AtomicBoolean publishEnqueued = new java.util.concurrent.atomic.AtomicBoolean(false);
+    private final java.util.concurrent.atomic.AtomicBoolean inPublishQueue = new java.util.concurrent.atomic.AtomicBoolean(false);
     private volatile long publishEnqueuedAtNanos = 0L;
     /** BO4 canonical planner lane stage (worker never blocks waiting for plot locks). */
     private final java.util.concurrent.atomic.AtomicBoolean planScheduled = new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -466,6 +467,18 @@ public class StatusHolder implements Comparable<StatusHolder> {
     public void resetPublishEnqueued() {
         this.publishEnqueuedAtNanos = 0L;
         this.publishEnqueued.set(false);
+    }
+
+    public boolean markInPublishQueue() {
+        return this.inPublishQueue.compareAndSet(false, true);
+    }
+
+    public void clearInPublishQueue() {
+        this.inPublishQueue.set(false);
+    }
+
+    public boolean isInPublishQueue() {
+        return this.inPublishQueue.get();
     }
 
     /** @return 1 if tracked as carver, 2 if tracked as full, 0 if already tracked/removed. */

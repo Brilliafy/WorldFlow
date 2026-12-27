@@ -175,6 +175,9 @@ public abstract class PlayerChunkMapEntryMixin implements IPlayerChunkMapEntry {
             return;
         }
 
+        // Trigger initial radial spawn burst once per ungenerated dimension before scheduling this entry.
+        com.cleanroommc.worldflow.pipeline.SpawnBurstCoordinator.tryStartForNearestPlayer(world, this.pos.x, this.pos.z);
+
         // Request asynchronous generation from the staged pipeline with PLAYER priority
         scheduler.requestChunk(
                 world,

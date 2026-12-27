@@ -56,6 +56,10 @@ public final class StageExecutors {
         GenerationWorkerPool.getInstance().executeLightLane(task, priority + PRIORITY_LIGHT_BOOST);
     }
 
+    public void executeLight(StatusHolder holder, int priority, Runnable task) {
+        GenerationWorkerPool.getInstance().executeLightLane(holder, task, priority + PRIORITY_LIGHT_BOOST);
+    }
+
     public void executeSerialFallback(Runnable task) {
         if (task == null) return;
         if (!this.initialized.get()) {

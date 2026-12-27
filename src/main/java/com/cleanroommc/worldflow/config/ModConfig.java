@@ -140,6 +140,15 @@ public class ModConfig {
         @Config.Comment("Pre-encode vanilla-wire-compatible SPacketChunkData on worker threads after LIGHT finishes to eliminate main-thread send stalls.")
         @Config.Name("Enable Async Chunk Send")
         public boolean enableAsyncChunkSend = true;
+
+        @Config.Comment("Generate initial chunks in expanding concentric rings starting strictly at the player's chunk when creating a new world or entering an ungenerated dimension, then hand off to normal priority scheduling.")
+        @Config.Name("Enable Initial Radial Spawn")
+        public boolean enableInitialRadialSpawn = true;
+
+        @Config.Comment("Maximum Chebyshev chunk radius for the initial radial spawn burst (clamped to server viewDistance). Radius 6 = 169 chunks.")
+        @Config.RangeInt(min = 2, max = 16)
+        @Config.Name("Initial Radial Spawn Radius")
+        public int initialRadialSpawnRadius = 6;
     }
 
     public static class Noise {

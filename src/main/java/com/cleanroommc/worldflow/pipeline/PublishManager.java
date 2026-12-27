@@ -167,7 +167,7 @@ public class PublishManager {
     }
 
     public void enqueueReady(StatusHolder holder) {
-        if (holder != null && holder.getWorld() != null) {
+        if (holder != null && holder.getWorld() != null && holder.markInPublishQueue()) {
             this.pendingPublishByWorld
                     .computeIfAbsent(holder.getWorld(), w -> new ConcurrentLinkedQueue<>())
                     .add(holder);
@@ -179,11 +179,7 @@ public class PublishManager {
     }
 
     public boolean isPending(StatusHolder holder) {
-        if (holder == null || holder.getWorld() == null) {
-            return false;
-        }
-        Queue<StatusHolder> queue = publishQueue(holder.getWorld());
-        return queue != null && queue.contains(holder);
+        return holder != null && holder.isInPublishQueue();
     }
 
     /**
@@ -228,26 +224,36 @@ public class PublishManager {
 
         int publishedCount = 0;
         long pubLoopStart = System.nanoTime();
-        if (!uncapped && !world.playerEntities.isEmpty() && queue.size() > 8) {
+        int dim = world.provider != null ? world.provider.getDimension() : 0;
+        long effectivePubBudgetNs = SpawnBurstCoordinator.INSTANCE.getPublishBudgetNanos(dim, NORMAL_PUBLISH_BUDGET_NANOS);
+        long effectiveMaxPkts = SpawnBurstCoordinator.INSTANCE.getMaxPacketsPerTick(dim, NORMAL_MAX_TOTAL_PACKETS_PER_TICK);
+        boolean burstActive = SpawnBurstCoordinator.INSTANCE.isBurstActive(dim);
+        if (!uncapped && (burstActive || (!world.playerEntities.isEmpty() && queue.size() > 8))) {
             long sortStart = System.nanoTime();
-            java.util.ArrayList<StatusHolder> pending = new java.util.ArrayList<>(queue.size());
+            java.util.ArrayList<StatusHolder> pending = SORT_HOLDER_SCRATCH.get();
+            pending.clear();
             StatusHolder h;
             while ((h = queue.poll()) != null) {
+                h.clearInPublishQueue();
                 if (h.getWorld() == world) {
                     pending.add(h);
                 }
             }
             this.pubMaxQueueDepth.accumulateAndGet(pending.size(), Math::max);
-            sortHoldersByPlayerDist(world, pending);
+            if (burstActive) {
+                sortHoldersByBurstRing(dim, pending);
+            } else {
+                sortHoldersByPlayerDist(world, pending);
+            }
             this.pubSortTotalNanos.addAndGet(System.nanoTime() - sortStart);
             int i = 0;
             for (; i < pending.size() && publishedCount < maxBudget; i++) {
                 if (publishedCount > 0) {
-                    if (System.nanoTime() - pubLoopStart >= NORMAL_PUBLISH_BUDGET_NANOS) {
+                    if (System.nanoTime() - pubLoopStart >= effectivePubBudgetNs) {
                         this.pubHitTimeCap.incrementAndGet();
                         break;
                     }
-                    if (this.packetsSentThisTick.get() >= NORMAL_MAX_TOTAL_PACKETS_PER_TICK) {
+                    if (this.packetsSentThisTick.get() >= effectiveMaxPkts) {
                         this.pubHitPktCap.incrementAndGet();
                         break;
                     }
@@ -256,18 +262,22 @@ public class PublishManager {
                 publishedCount++;
             }
             for (; i < pending.size(); i++) {
-                queue.add(pending.get(i));
+                StatusHolder rem = pending.get(i);
+                if (rem.markInPublishQueue()) {
+                    queue.add(rem);
+                }
             }
+            pending.clear();
         } else {
             int polled = 0;
             int scanBudget = uncapped ? Integer.MAX_VALUE : Math.max(256, maxBudget * 4);
             while (publishedCount < maxBudget && polled++ < scanBudget) {
                 if (!uncapped && publishedCount > 0) {
-                    if (System.nanoTime() - pubLoopStart >= NORMAL_PUBLISH_BUDGET_NANOS) {
+                    if (System.nanoTime() - pubLoopStart >= effectivePubBudgetNs) {
                         this.pubHitTimeCap.incrementAndGet();
                         break;
                     }
-                    if (this.packetsSentThisTick.get() >= NORMAL_MAX_TOTAL_PACKETS_PER_TICK) {
+                    if (this.packetsSentThisTick.get() >= effectiveMaxPkts) {
                         this.pubHitPktCap.incrementAndGet();
                         break;
                     }
@@ -276,12 +286,18 @@ public class PublishManager {
                 if (holder == null) {
                     break;
                 }
+                holder.clearInPublishQueue();
                 if (holder.getWorld() != world) {
                     continue;
                 }
                 publishChunk(world, holder);
                 publishedCount++;
             }
+        }
+        // Same-tick admission refill: immediately promote newly freed window slots instead of
+        // idling until the next PlayerChunkMap providePlayerChunk tick.
+        if (publishedCount > 0) {
+            GenerationScheduler.getInstance().drainPendingRequests();
         }
 
         // Cross-chunk writes aimed at already-published chunks are staged; apply them
@@ -374,6 +390,7 @@ public class PublishManager {
             GenerationScheduler.getInstance().onChunkPublished(world, holder);
             GenerationScheduler.getInstance().removeInFlight(world, key, holder);
             GenerationScheduler.getInstance().notifyNeighboursOfCompletion(world, cx, cz);
+            SpawnBurstCoordinator.INSTANCE.onChunkPublished(DimChunkKey.dimOf(world), cx, cz);
             return;
         }
 
@@ -615,6 +632,7 @@ public class PublishManager {
             GenerationScheduler.getInstance().onChunkPublished(world, holder);
             GenerationScheduler.getInstance().removeInFlight(world, key, holder);
             GenerationScheduler.getInstance().notifyNeighboursOfCompletion(world, cx, cz);
+            SpawnBurstCoordinator.INSTANCE.onChunkPublished(DimChunkKey.dimOf(world), cx, cz);
             // 9. Self-heal any loaded 3x3 neighbor left unpopulated/unlit by vanilla provideChunk
             // (which otherwise never gets sent to clients and poisons Actinium's ChunkTracker(1)
             // into hiding a 3x3 hole around it).
@@ -731,6 +749,45 @@ public class PublishManager {
         }
     }
 
+    private static final ThreadLocal<java.util.ArrayList<StatusHolder>> SORT_HOLDER_SCRATCH =
+            ThreadLocal.withInitial(() -> new java.util.ArrayList<>(64));
+    private static final ThreadLocal<java.util.ArrayList<StatusHolder>> SORT_HOLDER_TMP =
+            ThreadLocal.withInitial(() -> new java.util.ArrayList<>(64));
+
+    private static void sortHoldersByBurstRing(int dim, java.util.ArrayList<StatusHolder> list) {
+        int n = list.size();
+        if (n <= 1) {
+            return;
+        }
+        int[] center = SpawnBurstCoordinator.INSTANCE.getActiveCenter(dim);
+        if (center == null) {
+            return;
+        }
+        int cx0 = center[0];
+        int cz0 = center[1];
+        int rMax = center[2];
+        long[] scored = new long[n];
+        for (int i = 0; i < n; i++) {
+            StatusHolder h = list.get(i);
+            int dx = h.getPos().x - cx0;
+            int dz = h.getPos().z - cz0;
+            int ring = Math.max(Math.abs(dx), Math.abs(dz));
+            int distSq = dx * dx + dz * dz;
+            // Pack (outsideFlag, ring, distSq) into upper 32 bits for exact ascending radial order.
+            int rank = (ring <= rMax) ? ((ring << 16) | Math.min(0xFFFF, distSq)) : (0x40000000 | Math.min(0x3FFFFFFF, distSq));
+            scored[i] = (((long) rank) << 32) | (i & 0xFFFFFFFFL);
+        }
+        java.util.Arrays.sort(scored);
+        java.util.ArrayList<StatusHolder> tmp = SORT_HOLDER_TMP.get();
+        tmp.clear();
+        for (int i = 0; i < n; i++) {
+            tmp.add(list.get((int) scored[i]));
+        }
+        list.clear();
+        list.addAll(tmp);
+        tmp.clear();
+    }
+
     private static void sortHoldersByPlayerDist(WorldServer world, java.util.ArrayList<StatusHolder> list) {
         int n = list.size();
         if (n <= 1) {
@@ -758,12 +815,14 @@ public class PublishManager {
             scored[i] = (((long) dist) << 32) | (i & 0xFFFFFFFFL);
         }
         java.util.Arrays.sort(scored);
-        java.util.ArrayList<StatusHolder> tmp = new java.util.ArrayList<>(n);
+        java.util.ArrayList<StatusHolder> tmp = SORT_HOLDER_TMP.get();
+        tmp.clear();
         for (int i = 0; i < n; i++) {
             tmp.add(list.get((int) scored[i]));
         }
         list.clear();
         list.addAll(tmp);
+        tmp.clear();
     }
 
     private static void sortChunkKeysByPlayerDist(WorldServer world, java.util.ArrayList<Long> keys) {

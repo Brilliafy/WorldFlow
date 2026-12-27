@@ -156,10 +156,29 @@ public class GenerationScheduler {
             this.featureStartNanos = featureStartNanos;
         }
     }
-    private final ConcurrentLinkedQueue<DeferredLockEntry> deferredRegionLocks = new ConcurrentLinkedQueue<>();
-    private final java.util.concurrent.atomic.AtomicInteger deferredRegionLockCount = new java.util.concurrent.atomic.AtomicInteger(0);
-    private final AtomicBoolean drainingDeferredLocks = new AtomicBoolean(false);
-    private final AtomicBoolean drainDeferredAgain = new AtomicBoolean(false);
+    private final ConcurrentHashMap<Integer, DeferredDimQueue> deferredByDim = new ConcurrentHashMap<>();
+    private static final class DeferredDimQueue {
+        final ConcurrentLinkedQueue<DeferredLockEntry> queue = new ConcurrentLinkedQueue<>();
+        final java.util.concurrent.atomic.AtomicInteger count = new java.util.concurrent.atomic.AtomicInteger(0);
+        final AtomicBoolean draining = new AtomicBoolean(false);
+        final AtomicBoolean drainAgain = new AtomicBoolean(false);
+    }
+    private final ThreadLocal<ArrayList<DeferredLockEntry>> deferredScratch =
+            ThreadLocal.withInitial(() -> new ArrayList<>(32));
+    /** Tracks only holders parked at FEATURES_DONE waiting for their 3x3 light barrier. */
+    private final java.util.Set<StatusHolder> parkedFeaturesDoneSet = ConcurrentHashMap.newKeySet();
+    /** Tracks only holders whose own decoration completed and still await publish. */
+    private final java.util.Set<StatusHolder> publishableSet = ConcurrentHashMap.newKeySet();
+
+    private DeferredDimQueue deferredQueue(int dim) {
+        return this.deferredByDim.computeIfAbsent(dim, d -> new DeferredDimQueue());
+    }
+
+    private void enqueueDeferredLock(int dim, DeferredLockEntry entry) {
+        DeferredDimQueue q = deferredQueue(dim);
+        q.queue.add(entry);
+        q.count.incrementAndGet();
+    }
 
     private boolean hasConflictingReservation(int dim, int cx, int cz, int radius, long myOrder, boolean myIsLight) {
         if (this.reservedCenters.isEmpty()) {
@@ -370,6 +389,7 @@ public class GenerationScheduler {
             cancelPlanIfUnplanned(holder);
         }
         holder.setOwnDecorationDone(true);
+        this.publishableSet.add(holder);
         if (firstCompletion) {
             notifyPhaseDependents(holder);
         }
@@ -423,19 +443,38 @@ public class GenerationScheduler {
     }
 
     public void drainDeferredRegionLocks() {
-        if (this.deferredRegionLockCount.get() <= 0 && this.deferredRegionLocks.isEmpty()) {
+        if (this.deferredByDim.isEmpty()) {
             return;
         }
-        if (!this.drainingDeferredLocks.compareAndSet(false, true)) {
-            this.drainDeferredAgain.set(true);
+        for (DeferredDimQueue q : this.deferredByDim.values()) {
+            if (q.count.get() > 0 || !q.queue.isEmpty()) {
+                drainDeferredRegionLocks(q);
+            }
+        }
+    }
+
+    public void drainDeferredRegionLocks(int dim) {
+        DeferredDimQueue q = this.deferredByDim.get(dim);
+        if (q != null && (q.count.get() > 0 || !q.queue.isEmpty())) {
+            drainDeferredRegionLocks(q);
+        }
+    }
+
+    private void drainDeferredRegionLocks(DeferredDimQueue q) {
+        if (q.count.get() <= 0 && q.queue.isEmpty()) {
             return;
         }
+        if (!q.draining.compareAndSet(false, true)) {
+            q.drainAgain.set(true);
+            return;
+        }
+        ArrayList<DeferredLockEntry> batch = this.deferredScratch.get();
         try {
             do {
-                this.drainDeferredAgain.set(false);
-                int budget = this.deferredRegionLockCount.get();
+                q.drainAgain.set(false);
+                int budget = q.count.get();
                 if (budget <= 0) {
-                    if (this.deferredRegionLocks.isEmpty()) {
+                    if (q.queue.isEmpty()) {
                         break;
                     }
                     // Self-heal if counter ever drifted below actual queue contents.
@@ -443,20 +482,20 @@ public class GenerationScheduler {
                 }
                 long now = System.nanoTime();
                 int radius = getRegionLockRadius();
-                ArrayList<DeferredLockEntry> batch = new ArrayList<>(Math.min(budget, 1024));
+                batch.clear();
                 for (int i = 0; i < budget; i++) {
-                    DeferredLockEntry entry = this.deferredRegionLocks.poll();
+                    DeferredLockEntry entry = q.queue.poll();
                     if (entry == null) {
                         break;
                     }
-                    if (this.deferredRegionLockCount.get() > 0) {
-                        this.deferredRegionLockCount.decrementAndGet();
+                    if (q.count.get() > 0) {
+                        q.count.decrementAndGet();
                     }
                     batch.add(entry);
                 }
                 if (batch.size() > 1) {
                     // Priority-first drain: LIGHT passes first to free parked FEATURES_DONE memory,
-                    // then highest priorityScore (closest / forward-cone player chunks), then oldest.
+                    // then highest priorityScore (radial burst / closest / forward-cone), then oldest.
                     batch.sort((a, b) -> {
                         if (a.isLight != b.isLight) return a.isLight ? -1 : 1;
                         int ap = a.holder != null ? a.holder.getPriorityScore() : Integer.MIN_VALUE;
@@ -497,7 +536,7 @@ public class GenerationScheduler {
                             com.cleanroommc.worldflow.pipeline.lighting.AlfheimThreadLocalLight.recordLightLockWait(
                                     grantedAt - entry.enqueuedAtNanos);
                             try {
-                                StageExecutors.INSTANCE.executeLight(h.getPriorityScore() + PRIORITY_CONTINUATION_BOOST,
+                                StageExecutors.INSTANCE.executeLight(h, h.getPriorityScore() + PRIORITY_CONTINUATION_BOOST,
                                         () -> executeLightStage(h, h.getWorld(), h.getPos(), h.getProtoChunk(),
                                                 entry.neighbourhood, entry.featureStartNanos, grantedAt));
                             } catch (Throwable submitErr) {
@@ -510,8 +549,8 @@ public class GenerationScheduler {
                                 this.reservedCenters.putIfAbsent(h.getDimChunkKey(),
                                         new CenterReservation(h.getOrderSeq(), true));
                             }
-                            this.deferredRegionLocks.add(entry);
-                            this.deferredRegionLockCount.incrementAndGet();
+                            q.queue.add(entry);
+                            q.count.incrementAndGet();
                         }
                         continue;
                     }
@@ -539,13 +578,14 @@ public class GenerationScheduler {
                             this.reservedCenters.putIfAbsent(h.getDimChunkKey(),
                                     new CenterReservation(h.getOrderSeq(), false));
                         }
-                        this.deferredRegionLocks.add(entry);
-                        this.deferredRegionLockCount.incrementAndGet();
+                        q.queue.add(entry);
+                        q.count.incrementAndGet();
                     }
                 }
-            } while (this.drainDeferredAgain.get());
+            } while (q.drainAgain.get());
         } finally {
-            this.drainingDeferredLocks.set(false);
+            batch.clear();
+            q.draining.set(false);
         }
     }
 
@@ -554,11 +594,22 @@ public class GenerationScheduler {
     }
 
     public void sweepPublishable(WorldServer onlyWorld) {
-        drainDeferredRegionLocks();
+        if (onlyWorld != null) {
+            drainDeferredRegionLocks(DimChunkKey.dimOf(onlyWorld));
+        } else {
+            drainDeferredRegionLocks();
+        }
+        if (this.publishableSet.isEmpty()) {
+            return;
+        }
         boolean stillDeferred = false;
         long now = System.nanoTime();
-        for (StatusHolder holder : this.inFlight.values()) {
-            if (!holder.isOwnDecorationDone() || holder.isDone()) {
+        for (StatusHolder holder : this.publishableSet) {
+            if (holder == null || holder.isDone() || holder.isAbandoned()) {
+                this.publishableSet.remove(holder);
+                continue;
+            }
+            if (!holder.isOwnDecorationDone()) {
                 continue;
             }
             WorldServer world = holder.getWorld();
@@ -733,8 +784,10 @@ public class GenerationScheduler {
         this.fullFeatureOrderSequence.set(0);
         this.planHoldersByOrder.clear();
         this.activeWriters.clear();
-        this.deferredRegionLocks.clear();
-        this.deferredRegionLockCount.set(0);
+        this.deferredByDim.clear();
+        this.parkedFeaturesDoneSet.clear();
+        this.publishableSet.clear();
+        SpawnBurstCoordinator.INSTANCE.reset();
         this.reservedCenters.clear();
         this.spawnPlotPrewarmFutures.clear();
         this.dirtyPublishSweep.set(false);
@@ -801,7 +854,15 @@ public class GenerationScheduler {
 
     private static int computePlayerPriorityScore(WorldServer world, int cx, int cz, GenerationPriority priority) {
         int base = (priority != null ? priority : GenerationPriority.BACKGROUND).getWeight() * 10000;
-        if (priority != GenerationPriority.PLAYER || world == null || world.playerEntities.isEmpty()) {
+        if (priority != GenerationPriority.PLAYER || world == null) {
+            return base;
+        }
+        int dim = DimChunkKey.dimOf(world);
+        int burstScore = SpawnBurstCoordinator.INSTANCE.priorityScoreFor(dim, cx, cz);
+        if (burstScore != Integer.MIN_VALUE) {
+            return burstScore;
+        }
+        if (world.playerEntities.isEmpty()) {
             return base;
         }
         int bestDistSq = Integer.MAX_VALUE;
@@ -821,29 +882,36 @@ public class GenerationScheduler {
                 inForwardCone = true;
             }
         }
-        int distPenalty = bestDistSq == Integer.MAX_VALUE ? 0 : Math.min(8000, bestDistSq * 8);
+        int distPenalty = bestDistSq == Integer.MAX_VALUE ? 0 : Math.min(12000, bestDistSq * 6);
         return base - distPenalty + (inForwardCone ? 3000 : 0);
+    }
+
+    public void forceRefreshPendingPriorities(int dim) {
+        this.lastRescorePlayerChunk.remove(dim);
+        rescoreAllPending();
     }
 
     private void refreshPendingPrioritiesIfNeeded() {
         if (this.pendingRequestQueue.isEmpty()) {
             return;
         }
+        net.minecraft.server.MinecraftServer server =
+                net.minecraftforge.fml.common.FMLCommonHandler.instance().getMinecraftServerInstance();
+        if (server == null || server.worlds == null) {
+            return;
+        }
         boolean moved = false;
-        java.util.HashSet<Integer> seenDims = new java.util.HashSet<>(4);
-        for (StatusHolder h : this.pendingRequests.values()) {
-            if (h == null || h.getWorld() == null || h.getInitialPriority() != GenerationPriority.PLAYER) {
+        for (WorldServer w : server.worlds) {
+            if (w == null || w.playerEntities == null || w.playerEntities.isEmpty()) {
                 continue;
             }
-            WorldServer w = h.getWorld();
-            int dim = h.getDimension();
-            if (!seenDims.add(dim) || w.playerEntities.isEmpty()) {
-                continue;
-            }
+            int dim = DimChunkKey.dimOf(w);
+            SpawnBurstCoordinator.INSTANCE.checkTimeout(dim);
             net.minecraft.entity.player.EntityPlayer p = w.playerEntities.get(0);
             if (p == null) continue;
             int px = ((int) Math.floor(p.posX)) >> 4;
             int pz = ((int) Math.floor(p.posZ)) >> 4;
+            int thresh = SpawnBurstCoordinator.INSTANCE.isBurstActive(dim) ? 1 : 2;
             Long prev = this.lastRescorePlayerChunk.get(dim);
             if (prev == null) {
                 this.lastRescorePlayerChunk.put(dim, ChunkPos.asLong(px, pz));
@@ -851,7 +919,7 @@ public class GenerationScheduler {
             } else {
                 int opx = (int) prev.longValue();
                 int opz = (int) (prev.longValue() >> 32);
-                if (Math.abs(px - opx) > 2 || Math.abs(pz - opz) > 2) {
+                if (Math.abs(px - opx) >= thresh || Math.abs(pz - opz) >= thresh) {
                     this.lastRescorePlayerChunk.put(dim, ChunkPos.asLong(px, pz));
                     moved = true;
                 }
@@ -860,6 +928,10 @@ public class GenerationScheduler {
         if (!moved) {
             return;
         }
+        rescoreAllPending();
+    }
+
+    private void rescoreAllPending() {
         java.util.ArrayList<StatusHolder> drained = new java.util.ArrayList<>(this.pendingRequestQueue.size());
         this.pendingRequestQueue.drainTo(drained);
         for (int i = 0; i < drained.size(); i++) {
@@ -873,12 +945,15 @@ public class GenerationScheduler {
             }
             this.pendingRequestQueue.add(h);
         }
-        if (this.deferredRegionLockCount.get() > 0) {
-            for (DeferredLockEntry entry : this.deferredRegionLocks) {
-                StatusHolder h = entry != null ? entry.holder : null;
-                if (h != null && !h.isDone() && !h.isAbandoned()
-                        && h.getInitialPriority() == GenerationPriority.PLAYER) {
-                    h.setPriorityScore(computePlayerPriorityScore(h.getWorld(), h.getPos().x, h.getPos().z, GenerationPriority.PLAYER));
+        if (!this.deferredByDim.isEmpty()) {
+            for (DeferredDimQueue dq : this.deferredByDim.values()) {
+                if (dq.count.get() <= 0) continue;
+                for (DeferredLockEntry entry : dq.queue) {
+                    StatusHolder h = entry != null ? entry.holder : null;
+                    if (h != null && !h.isDone() && !h.isAbandoned()
+                            && h.getInitialPriority() == GenerationPriority.PLAYER) {
+                        h.setPriorityScore(computePlayerPriorityScore(h.getWorld(), h.getPos().x, h.getPos().z, GenerationPriority.PLAYER));
+                    }
                 }
             }
         }
@@ -990,7 +1065,7 @@ public class GenerationScheduler {
             }
             clearCenterReservation(holder);
             holder.releaseRegionLockToken();
-            drainDeferredRegionLocks();
+            drainDeferredRegionLocks(holder.getDimension());
         }
     }
 
@@ -1060,6 +1135,7 @@ public class GenerationScheduler {
 
     private void trackFeaturesDoneAdded(StatusHolder holder) {
         if (holder != null && holder.markFeaturesDoneCounted()) {
+            this.parkedFeaturesDoneSet.add(holder);
             com.cleanroommc.worldflow.pipeline.otg.MemoryBudget.setParkedFeaturesDone(
                     this.featuresDoneInFlightCount.incrementAndGet());
         }
@@ -1067,6 +1143,7 @@ public class GenerationScheduler {
 
     private void trackFeaturesDoneRemoved(StatusHolder holder) {
         if (holder != null && holder.unmarkFeaturesDoneCounted()) {
+            this.parkedFeaturesDoneSet.remove(holder);
             com.cleanroommc.worldflow.pipeline.otg.MemoryBudget.setParkedFeaturesDone(
                     this.featuresDoneInFlightCount.decrementAndGet());
         }
@@ -2182,10 +2259,9 @@ public class GenerationScheduler {
                     // disjoint chunks scale across all cores (event-driven wake on every release;
                     // center-only reservation after DEFERRED_LOCK_ESCALATE_NANOS).
                     holder.setDeferredRegionLock(true);
-                    this.deferredRegionLocks.add(new DeferredLockEntry(holder, neighbourhood, System.nanoTime()));
-                    this.deferredRegionLockCount.incrementAndGet();
+                    enqueueDeferredLock(dim, new DeferredLockEntry(holder, neighbourhood, System.nanoTime()));
                     // Close lost-wakeup race if a neighbor finished between tryAcquireImmediate and add.
-                    drainDeferredRegionLocks();
+                    drainDeferredRegionLocks(dim);
                 }
             } else {
                 StageExecutors.INSTANCE.executeFeature(holder.getPriorityScore(),
@@ -2846,7 +2922,7 @@ public class GenerationScheduler {
             finishFeatureAccounting(holder, proto, stageStartNanos);
             clearCenterReservation(holder);
             holder.releaseRegionLockToken();
-            drainDeferredRegionLocks();
+            drainDeferredRegionLocks(holder.getDimension());
             return;
         }
         // Keep this holder marked active through lighting/delta commit. Overlapping 3x3
@@ -2905,7 +2981,7 @@ public class GenerationScheduler {
             holder.getFeaturesDoneFuture().complete(proto.getChunk());
             clearCenterReservation(holder);
             holder.releaseRegionLockToken();
-            drainDeferredRegionLocks();
+            drainDeferredRegionLocks(holder.getDimension());
             drainPendingRequests();
             notifyNeighboursFeaturesDone(world, pos.x, pos.z);
             checkAndScheduleLight(holder);
@@ -3198,12 +3274,12 @@ public class GenerationScheduler {
             // Convoy-free deferral for LIGHT too: avoid parking with partial READ slots held
             // against a busy FEATURES writer (event-driven wake on every token release).
             holder.setDeferredRegionLock(true);
-            this.deferredRegionLocks.add(new DeferredLockEntry(holder, neighbourhood, lockReqAtNanos, true, featureStartNanos));
-            this.deferredRegionLockCount.incrementAndGet();
+            enqueueDeferredLock(holder.getDimension(),
+                    new DeferredLockEntry(holder, neighbourhood, lockReqAtNanos, true, featureStartNanos));
             // Close lost-wakeup race if a neighbor finished between tryAcquireLightImmediate and add.
-            drainDeferredRegionLocks();
+            drainDeferredRegionLocks(holder.getDimension());
         } else {
-            StageExecutors.INSTANCE.executeLight(holder.getPriorityScore() + PRIORITY_CONTINUATION_BOOST,
+            StageExecutors.INSTANCE.executeLight(holder, holder.getPriorityScore() + PRIORITY_CONTINUATION_BOOST,
                     () -> executeLightStage(holder, world, pos, proto, neighbourhood, featureStartNanos, lockReqAtNanos));
         }
     }
@@ -3756,8 +3832,8 @@ public class GenerationScheduler {
                     com.cleanroommc.worldflow.pipeline.lighting.AlfheimThreadLocalLight.LIGHT_MAX_LOCK_WAIT_NANOS.get() / 1_000_000.0,
                     com.cleanroommc.worldflow.pipeline.lighting.AlfheimThreadLocalLight.LIGHT_EXT_DELTAS_QUEUED.get(),
                     sp != null ? sp.getShardCount() : 0,
-                    sp != null ? sp.localPopCount.get() : 0,
-                    sp != null ? sp.stealCount.get() : 0,
+                    sp != null ? sp.localPopCount.sum() : 0,
+                    sp != null ? sp.stealCount.sum() : 0,
                     sp != null ? sp.parkCount.get() : 0,
                     sp != null ? sp.wakeCount.get() : 0,
                     sp != null ? sp.maxTaskWaitNanos.get() / 1_000_000.0 : 0.0,
@@ -3949,6 +4025,7 @@ public class GenerationScheduler {
     /** Removes a holder whose contract is already satisfied (e.g. CARVERS-only neighbour). */
     public void removeInFlightQuiet(DimChunkKey key, StatusHolder expected) {
         if (this.inFlight.remove(key, expected)) {
+            this.publishableSet.remove(expected);
             expected.cancelRegionLockRequest();
             markFeatureInactive(expected);
             trackInFlightRemoved(expected);
@@ -3970,6 +4047,7 @@ public class GenerationScheduler {
             return;
         }
         if (this.inFlight.remove(key, expected)) {
+            this.publishableSet.remove(expected);
             expected.cancelRegionLockRequest();
             markFeatureInactive(expected);
             trackInFlightRemoved(expected);
@@ -3999,9 +4077,11 @@ public class GenerationScheduler {
         cancelPlanIfUnplanned(holder);
         holder.markAbandoned();
         if (this.inFlight.remove(dKey, holder)) {
+            this.publishableSet.remove(holder);
             trackInFlightRemoved(holder);
             releaseProtected(holder);
         } else {
+            this.publishableSet.remove(holder);
             trackFeaturesDoneRemoved(holder);
         }
         this.pendingRequests.remove(dKey, holder);
@@ -4014,7 +4094,7 @@ public class GenerationScheduler {
         holder.getFuture().completeExceptionally(cancelled);
         notifyNeighboursFeaturesDone(holder.getWorld(), holder.getPos().x, holder.getPos().z);
         notifyNeighboursOfCompletion(holder.getWorld(), holder.getPos().x, holder.getPos().z);
-        drainDeferredRegionLocks();
+        drainDeferredRegionLocks(dim);
     }
 
     public void removeInFlight(int dim, long key) {
@@ -4024,6 +4104,7 @@ public class GenerationScheduler {
     public void removeInFlight(DimChunkKey key) {
         StatusHolder removed = this.inFlight.remove(key);
         if (removed != null) {
+            this.publishableSet.remove(removed);
             removed.cancelRegionLockRequest();
             markFeatureInactive(removed);
             cancelPlanIfUnplanned(removed);
@@ -4122,7 +4203,7 @@ public class GenerationScheduler {
         return false;
     }
 
-    private void drainPendingRequests() {
+    void drainPendingRequests() {
         // Never admit new generations during a save: unloadarea's drops call this
         // from the server thread, which otherwise starts features while saveAll is
         // iterating Recurrent Complex's saved data.
@@ -4152,15 +4233,15 @@ public class GenerationScheduler {
             }
             this.promotePending(key, holder);
         }
-        // Barrier-closing priority: ALWAYS promote queued FULL neighbors adjacent to already-parked
-        // FEATURES_DONE holders first (even during soft backpressure) so parked ProtoChunks drain!
+        // Barrier-closing priority: scan ONLY parkedFeaturesDoneSet instead of all inFlight.values().
         int barrierPromoteCap = maxInFlight + Math.max(16, GenerationWorkerPool.getMaxTotalWorkers() * 2);
-        if (this.featuresDoneInFlightCount.get() > 0 && activeFullInFlightCount() < barrierPromoteCap) {
-            for (StatusHolder fd : this.inFlight.values()) {
+        if (!this.parkedFeaturesDoneSet.isEmpty() && activeFullInFlightCount() < barrierPromoteCap) {
+            for (StatusHolder fd : this.parkedFeaturesDoneSet) {
                 if (activeFullInFlightCount() >= barrierPromoteCap) {
                     break;
                 }
                 if (fd == null || !fd.isFeaturesDone() || fd.isLightScheduled() || fd.isDone() || fd.isAbandoned()) {
+                    this.parkedFeaturesDoneSet.remove(fd);
                     continue;
                 }
                 int dim = fd.getDimension();
