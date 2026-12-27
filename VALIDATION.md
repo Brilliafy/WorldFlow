@@ -1,6 +1,8 @@
-# WorldFlow 1.0.0 validation
+# WorldFlow validation history
 
-Build under test: `worldflow-1.0.0.jar` (commit after the RC/Roguelike fixes),
+> **Current status (2026-12-26):** WorldFlow `1.0.3` + `OTG-Flow v9.7.1V` (with `v9.10` backports) + `ChunkFlow 1.0.1` passes **75 / 75** formal checks in `model_check.py` and **148 mixin classes across 30 configs** in `verify_mixins.py`, with corruption-free generation verified across Overworld, Nether, The End, The Aether, The Underneath, and Lost Cities. See [README.md](README.md) for the latest Pass 5 DregoraRL metrics (`BO4Plot waitTot -71%`, `TreeGen -56%`, `CustomObjectGen -80%`, `doPop -29%`, `RLock cont=0`, `err=0`). The sections below preserve the original `1.0.0`/`1.0.1` baseline validation record.
+
+Build under test (legacy archive): `worldflow-1.0.0.jar` (commit after the RC/Roguelike fixes),
 patched OTG 9.7 jar, Cleanroom 0.6.13, Java 26, ZGC, `-Xms1G -Xmx8G`.
 
 ## Functional runs

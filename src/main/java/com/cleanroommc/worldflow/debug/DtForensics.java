@@ -244,6 +244,14 @@ public final class DtForensics {
         return name.contains("BlockBranch");
     }
 
+    public static boolean isDtRootyState(@Nullable IBlockState state) {
+        if (state == null) {
+            return false;
+        }
+        String name = state.getBlock().getClass().getName();
+        return name.contains("BlockRooty");
+    }
+
     public static boolean isDtState(@Nullable IBlockState state) {
         if (state == null) {
             return false;

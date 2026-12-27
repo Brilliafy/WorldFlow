@@ -1,6 +1,26 @@
 # WorldFlow Changelog
 
-## v1.0.2 — 2026-10-20
+## v1.0.3 - Concurrency, Lighting, Six-Dimension & Pass 1-5 Update (2026-12-26)
+
+### Release Defaults
+- Disabled `enableTraceLogging`, `traceChunkFingerprints`, and gated `logMetricsNow()`, `[WF-SLOW-LIGHT]`, and `[WF-SLOW-PUB]` behind `WorldFlowTrace.isEnabled()` for clean, low-overhead release runs.
+- `enableParallelGeneration`, `enableRegionLocking`, `decoupleLightStage`, and `enableAsyncChunkSend` default to `true`; `enableBiomePrefetcher` defaults to `false`.
+
+### Architecture & Determinism
+- Strict `FEATURES_DONE -> 3x3 Barrier -> LIGHT -> SPacketChunkData -> FULL` pipeline with asymmetric RW `AsyncRegionLock` (distance-2 parallel `LIGHT`, FIFO writer fairness, zero-partial-slot center reservations).
+- Canonical `(cx, cz)` total order (`CanonicalOrder`) and lazy sparse LWW conflict resolution in `ProtoChunk` and `CascadeBlockBuffer` (compact primitive `BlockQueue`, batched TE ops, canonical entity/tick flush ordering, `WorldFlowEntityList` batch coalescing).
+- Starlight-style `FlatLightPropagator` (primitive `int[]` queue, `3x3` `ExtendedBlockStorage` cache, `int[9]` section bitmap, darkening+brightening BFS, dirty section masks) and `LightDeltaBuffer` for seamless cross-chunk lighting.
+- 3-tier `GenerationWorkerPool` (`lightLane` > `baseLane` > `FEATURES` shards, `LockSupport.parkNanos`, shard scaling `1..16`).
+- `RYOW` 16-bit vertical section mask and published `3x3` `ProtoChunk` stencil fixing DynamicTrees bare/thin Skyroot skeletons and Underneath missing-block RMW gaps.
+- `AsyncChunkPacketBuilder` off-thread `SPacketChunkData` encoding, global `16` pkt/tick budget, player-first forward-cone scheduling, ZGC-aware `MemoryBudget`, `DeadlockAndStallDetector`, `SilentErrorTracker`, and `ModVerificationReport`.
+
+### Verified Six-Dimension Support & Mod Optimizations (30 Mixin Configs, 148 Classes)
+- Verified corruption-free across **Overworld, Nether, The End, The Aether, The Underneath, and Lost Cities**.
+- Added and optimized integrations across `OTG-Flow`, `BetterNether`, `DynamicTrees` (+ addons), `BetterCaves`, `BetterMineshafts`, `YungsLaw`, `LostCities`, `The Aether`, `VerticallyStackedDimensions` (DimStack), `Quark`, `Recurrent Complex`, `RLTweaker`, `Doomlike Dungeons`, `Roguelike Dungeons`, `BattleTowers`, `Ice and Fire`, `Lycanites Mobs`, `Biomes O' Plenty`, `CoralReef`, `IllagersPlus`, `Arachnid`, `NuclearCraft`, `Charm`, `SnowRealMagic`, `SRParasites`, `SereneSeasons`, `Alfheim`, `NoiseThreader`, `UniversalTweaks`, and `FancyMenu` (client FD-leak fix).
+- Pass 5 measured wins on DregoraRL: `BO4Plot waitTot` `-71%`, `waitMax` `-70%`, `holdTot` `-59%`, `holdMax` `-71%`, `Obj loadTot` `-52%`, `TreeGen` `-56%`, `CustomObjectGen` `-80%`, `doPop` `-29%`, `RLock` `4,270 / 4,270` immediate (`cont=0`), `err=0`, `SerialFB=0`.
+- Verified with `model_check.py` (75 / 75 pass) and `verify_mixins.py` (148 mixin classes, 30 configs, 97 SRG refmap entries, 83 OTG-Flow ABI refs).
+
+## v1.0.2 - 2026-10-20
 
 ### Optional integrations / standalone
 - New Mixin config plugin uses Forge `Loader.isModLoaded` to skip RC/BOP/Roguelike/
@@ -15,7 +35,7 @@
 ### Memory (heap dump analysis)
 - Eclipse MAT on a live 4.4 GB heap dump: no WorldFlow plotter leak. Largest
   retainers were OTG's global BO4 object definitions (1,998 objects / 522 MB,
-  plus 747 MB NBT) and OTG's `CachedBiomeGenerator` (403 MB) — the pack's fixed
+  plus 747 MB NBT) and OTG's `CachedBiomeGenerator` (403 MB): the pack's fixed
   structures and the biome cache.
 - Capped OTG's biome cache from 4096 to 512 entries and the per-worker read cache
   from 8192 to 512. Saves roughly 250-300 MB at steady state.
@@ -30,7 +50,7 @@
 - BOP grass/plant missing-variant guards; OTG smoothing null guard + per-structure
   spawn lock; carver cache 8192 -> 2048; staging cap/trim + persisted staging cleanup.
 
-## v1.0.1 — 2026-10-20
+## v1.0.1 - 2026-10-20
 
 ### placeTree NPE
 - `ForgeWorld.world` is a plain public field written by `provideWorldInstance`.
@@ -59,7 +79,7 @@
 - Fresh r8 staging measurement: 42,287 staged blocks across 53 chunks; unloadarea
   discards the area, the remaining frontier is bounded.
 
-## v1.0.0 — 2026-10-20
+## v1.0.0 - 2026-10-20
 
 ### Parallel OTG plotter (experimental)
 - OTG's `CustomStructurePlotter` can run on a 4-thread pool (binary patch,
@@ -154,7 +174,7 @@
   90 W USB-C removes it.
 - The save window waits for in-flight plots (bounded).
 
-## v1.0.0-rc1 — 2026-10-19
+## v1.0.0-rc1 - 2026-10-19
 
 ### Determinism
 - **Terrain is bit-identical across independent runs**: biomes, heightmap and base

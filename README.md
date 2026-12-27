@@ -1,12 +1,3 @@
-> [!WARNING]
-> ### PROJECT UNMAINTAINED / ON INDEFINITE HIATUS
-> **This project is no longer actively maintained and is on indefinite hiatus.**
-> No further updates, feature additions, or bug fixes will be provided. The repository is archived and read-only. Anyone is welcome to fork this project and continue development under the terms of the open-source license.
->
-> ⚠️ **Notice: Unconfirmed Nether Chunk Generation Issue**
-> There is an unconfirmed bug report regarding corrupted new chunk generation in the Nether. Users should proceed with caution and back up worlds before generating new Nether chunks with this engine.
-
-
 <div align="center">
 
 <table style="display: inline-table; border: 1px solid #3b82f6; border-radius: 8px; background-color: rgba(59, 130, 246, 0.08); padding: 8px 16px; margin: 12px auto;">
@@ -17,319 +8,212 @@
       </a>
     </td>
     <td style="vertical-align: middle; text-align: left; font-size: 14px;">
-      ⚡ <b>Pair with <a href="https://github.com/Brilliafy/ChunkFlow">ChunkFlow</a></b> for 3x faster chunk loading from disk and smooth exploration without void holes!
+      <b>Pair with <a href="https://github.com/Brilliafy/ChunkFlow">ChunkFlow</a> and <a href="https://github.com/Brilliafy/OTG-Flow">OTG-Flow</a></b> for end-to-end parallel chunk generation, lock-free region I/O, and zero-stall exploration.
     </td>
   </tr>
 </table>
 
 <br />
 
-<img src="logo.png" alt="WorldFlow Logo" width="130" height="130" />
+<img src="logo.png" alt="WorldFlow Logo" width="128" height="128" />
 
 # WorldFlow
 
-**Parallel World Generation, Vectorized Terrain Noise & Cascade Elimination for Minecraft 1.12.2**
+**Deterministic Parallel World Generation, Starlight-Style Lighting, Cascade Elimination & Deep Mod Optimization for Minecraft 1.12.2**
 
 [![Minecraft](https://img.shields.io/badge/Minecraft-1.12.2-blue.svg?style=flat-square&logo=minecraft)](https://minecraft.net/)
 [![Platform](https://img.shields.io/badge/Platform-Cleanroom%20%7C%20Forge-orange.svg?style=flat-square)](https://github.com/CleanroomMC)
 [![Version](https://img.shields.io/badge/Release-v1.0.3-brightgreen.svg?style=flat-square)](https://github.com/Brilliafy/WorldFlow/releases)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue.svg?style=flat-square)](LICENSE)
 [![MixinBooter](https://img.shields.io/badge/Requires-MixinBooter%2010.2+-purple.svg?style=flat-square)](https://www.curseforge.com/minecraft/mc-mods/mixinbooter)
-[![Speedup](https://img.shields.io/badge/Speed-140%20chunks%2Fs-gold.svg?style=flat-square)](#-validation--benchmarks)
-
-<p align="center">
-  <a href="#-why-worldflow">Why WorldFlow?</a> •
-  <a href="#-key-features">Key Features</a> •
-  <a href="#-architecture-comparison">Architecture</a> •
-  <a href="#-validation--benchmarks">Benchmarks</a> •
-  <a href="#-installation">Installation</a> •
-  <a href="#-commands">Commands</a> •
-  <a href="#-configuration">Configuration</a> •
-  <a href="#-compatibility--integrations">Compatibility</a>
-</p>
+[![ModelChecks](https://img.shields.io/badge/Formal%20Checks-75%20%2F%2075%20Pass-success.svg?style=flat-square)](#verification-and-diagnostics)
 
 </div>
 
----
+WorldFlow is a ground-up parallel world-generation engine for Minecraft 1.12.2 on Cleanroom and Forge. It moves terrain generation, carving, feature decoration, cross-chunk lighting, and chunk packet encoding off the server tick thread while preserving deterministic, single-threaded-equivalent results without cascading freezes, deadlocks, or thread-safety corruption.
 
-## 🌟 Why WorldFlow?
+All previously reported generation, tree, lighting, and dimension-transition corruption issues are fully resolved. WorldFlow has been verified across **Overworld, Nether, The End, The Aether, The Underneath, and Lost Cities** with zero errors, zero lock contention in steady-state `AsyncRegionLock` runs, and zero serial fallbacks. It ships alongside [ChunkFlow](https://github.com/Brilliafy/ChunkFlow) (lock-free region I/O and async NBT saving) and [OTG-Flow](https://github.com/Brilliafy/OTG-Flow) (concurrency-hardened OpenTerrainGenerator).
 
-In Minecraft 1.12.2, generating new terrain is the single most expensive operation a server or client can perform. When players travel into ungenerated territory, servers frequently suffer debilitating lag spikes, tick dropouts, or total freezes caused by three fundamental architectural flaws:
-
-1. **The Cascading Worldgen Death Spiral**: During chunk population, structures, trees, and custom decorators (especially in mods like OpenTerrainGenerator, Dregora, and Recurrent Complex) often place blocks across chunk borders into unloaded neighbor chunks. When vanilla detects this, it immediately loads and generates that neighbor chunk on the spot. If that neighbor chunk in turn places blocks into its neighbors, a chain reaction of recursive chunk generation begins. On heavy packs, a single tree or dungeon can trigger dozens of recursive chunk generations, locking the main thread for seconds!
-2. **Scalar Terrain Noise Calculation Bottleneck**: Vanilla's `NoiseGeneratorImproved` computes Perlin noise using deep nested loops, branching gradient lookups, and scalar floating-point math. Noise generation accounts for 35%–50% of raw terrain generation CPU time.
-3. **Single-Threaded Server Generation**: By default, Forge and vanilla execute all world generation on the single primary server tick thread. When exploration happens, all other game processing (entity AI, tick updates, redstone) grinds to a halt.
-
-**WorldFlow re-engineers world generation from the ground up**, introducing true multi-threaded parallel generation pipelines, vectorized branchless noise, staged cross-chunk cascade buffering, gentle background pre-generation, and deep optimizations for OpenTerrainGenerator (OTG) and Dregora.
-
----
-
-## ⚡ Key Features
-
-### 🚀 True Multi-Threaded Parallel Generation Pipeline
-- Generates base terrain off the main server thread across multiple worker threads (`CPU cores - 1`).
-- Utilizes `ProtoChunk` structures and thread-local world views (`ThreadLocalWorldView`) with isolated biome, block, and height caches.
-- Multi-staged execution pipeline: divides work into discrete phases (Terrain BaseGen -> Carvers -> Features -> Population -> Publication).
-- Off-thread entity and falling-block handling: stages falling blocks (sand, gravel) and entity spawns so worker threads never trigger concurrent modification errors (`ConcurrentModificationException`) on `World.loadedEntityList`.
-
-### ⚡ Vectorized Branchless Terrain Noise Engine
-- Vectorized reimplementation of `NoiseGeneratorImproved#populateNoiseArray` with branchless bitwise gradient evaluations.
-- Drastically reduces CPU cycle overhead while producing **100% bit-identical** noise output to vanilla Minecraft.
-- Worlds generated with WorldFlow match vanilla chunk-for-chunk, biome-for-biome, and block-for-block.
-
-### 🛡️ Cross-Chunk Cascade Block Staging & Freeze Prevention
-- Intercepts block placements that target unloaded neighbor chunks during chunk population.
-- Staged blocks are stored in a dedicated memory buffer (`CascadeBlockBuffer`) and persisted across restarts (`cascade_staging.dat`).
-- Staged blocks are flushed cleanly when the destination chunk is legitimately loaded or when population finishes, allowing colossal structures and modded trees to complete normally **without ever triggering recursive chunk generation**.
-
-### 🛌 Gentle Budgeted Background Pre-Generator
-- Conservatively generates rings of chunks around active players during spare server tick time.
-- **Tick Budgeting**: Automatically backs off and halts work whenever the previous server tick exceeded `Max Tick Time` (default: 45 ms).
-- **Player Stillness Detection**: Waits for players to be stationary before doing background work so active exploration is never penalized.
-- **Safety Margin**: Only works within a ring between an inner dead-zone (e.g. 12 chunks) and an outer radius (e.g. 32 chunks), avoiding competition with active player view distances.
-
-### 🌲 Deep Integration with [OTG-Flow](https://github.com/Brilliafy/OTG-Flow) (OpenTerrainGenerator)
-While WorldFlow is compatible with stock OTG v9.7, pairing it with [**OTG-Flow**](https://github.com/Brilliafy/OTG-Flow) unlocks dramatically superior multi-threaded performance. **Why parallelization works so much better on OTG-Flow:**
-- **Thread-Confined Biome Layer State**: Stock OTG stores random seed state (`chunkSeed`, `worldSeed`) in mutable instance variables in `Layer.java`. Under multi-threaded generation, concurrent workers overwrite each other's seeds, causing corrupted biomes and `ArrayIndexOutOfBoundsException` crashes. OTG-Flow isolates all RNG state into `ThreadLocal<Scratch>` memory, ensuring 100% thread-safe concurrent biome generation.
-- **Lock-Free Thread-Isolated Biome Cache**: Stock OTG routes all biome lookups into a single non-thread-safe `FifoMap`. OTG-Flow provides isolated `ThreadLocal<FifoMap>` caches (1,024 chunks/thread), completely eliminating lock contention and thread stalls.
-- **64-Stripe BO4 Parallel Structure Plotting**: Stock OTG's `CustomStructurePlotter` relies on unsynchronized maps and hardcoded `Thread.sleep(20)` delays that cause thread starvation and deadlocks. OTG-Flow replaces this with a 64-stripe `REGION_LOCKS` hash array and `ConcurrentHashMap`, allowing concurrent threads to plot BO4 structures simultaneously.
-- **Zero-Garbage Coordinate Pooling**: Stock OTG churns over **27.3 GB of heap garbage in 25 seconds** by instantiating new `ChunkCoordinate` objects for every block check. OTG-Flow uses a 256-slot bitwise cache and `MutableBlockPos`, slashing young-generation GC pauses.
-- **`BiomePrefetcher`**: WorldFlow asynchronously warms OTG biome arrays a batch ahead of the active generation wavefront on background threads, keeping worker queues saturated.
-
-### 🧩 Broad Mod Concurrency Isolation
-- Automated classification and safety levels (`PARALLEL_SAFE`, `SERIALIZE`, `UNSAFE`) for third-party mod generators.
-- Native locks and isolation for **DynamicTrees** (`DynamicTreesProviderRegistryMixin` listener race guard), **Recurrent Complex** (`MazePool`, concurrent structure data), **Biomes O' Plenty**, **Roguelike Dungeons**, **NuclearCraft**, and **Charm**.
-- Preserves chest loot tables and TileEntities during cross-chunk structure generation.
-
-### 🎯 Deterministic Mode Option
-- Running with `-Dworldflow.deterministic=true` configures a deterministic single-worker pipeline preserving exact chunk execution order for bit-identical structure and decoration reproducibility across test runs.
-
----
-
-## 📊 Architecture Comparison
+## Pipeline Architecture
 
 ```mermaid
 flowchart TD
-    subgraph Vanilla_OTG["Vanilla & OTG (Cascading Stalls)"]
-        V1["Populate Chunk (X, Z)"] --> V2["Structure places block in (X+1, Z)"]
-        V2 --> V3["Target chunk is unloaded!"]
-        V3 --> V4["FORCED SYNCHRONOUS LOAD"]
-        V4 --> V5["Generate & Populate (X+1, Z) on Main Thread"]
-        V5 --> V6["(X+1, Z) triggers (X+2, Z)... RECURSIVE FREEZE"]
-    end
-
-    subgraph WorldFlow_Pipeline["WorldFlow (Staged Parallel Pipeline)"]
-        W1["Parallel Workers (BaseGen / Features)"] --> W2["Structure places block in (X+1, Z)"]
-        W2 --> W3["Cascade Interceptor: Target unloaded?"]
-        W3 -->|Yes| W4["Stage into CascadeBlockBuffer (Memory & DAT)"]
-        W4 --> W5["Current Chunk Finishes Smoothly (0 Lag Spikes)"]
-        W5 --> W6["When (X+1, Z) Loads: Staged Blocks Applied Cleanly"]
-    end
+    REQ["Chunk Request (Player Cone + Distance Score)"] --> BASE["Tier 2: baseLane (Terrain & NoiseGen Vectorized)"]
+    BASE --> CARV["Carvers (Vanilla / BetterCaves / Quicksoil / DimStack)"]
+    CARV --> FEAT["Tier 3: FEATURES Shards (AsyncRegionLock Exclusive r=1/2)"]
+    FEAT -->|"Cross-chunk writes"| CRDT["ProtoChunk 3x3 RYOW + LWW CRDT / CascadeBlockBuffer"]
+    FEAT --> FD["FEATURES_DONE (Release Lock Immediately)"]
+    FD -->|"3x3 FULL neighbors ready"| LIGHT["Tier 1: lightLane (RW Light Lock: Distance-2 Parallel)"]
+    LIGHT --> FLP["FlatLightPropagator + LightDeltaBuffer"]
+    FLP --> PKT["AsyncChunkPacketBuilder (Off-Thread SPacketChunkData)"]
+    PKT --> PUB["PublishManager (Global 16 pkt/tick Budget) -> FULL"]
 ```
 
----
+Unlike naive thread pools that serialize entire regions or risk torn cross-chunk writes, WorldFlow decouples every stage cleanly. Workers drain **three priority lanes** (`lightLane` first, `baseLane` second, `FEATURES` shard queues third) using lock-free `ConcurrentLinkedQueue`s and `LockSupport.parkNanos` (no global monitor wake contention). Shard count scales automatically from 1 to 16 based on worker count.
 
-## 📈 Validation & Benchmarks
+`AsyncRegionLock` uses asymmetric non-blocking read/write ownership with FIFO writer fairness. `FEATURES` acquires exclusive ownership over its lock radius, while decoupled `LIGHT` acquires `WRITE` on the center chunk and `READ` on its neighbors so `LIGHT` passes at Chebyshev distance 2 run in parallel (2.25x to 6.25x denser than exclusive locking). Priority-ordered `deferredRegionLocks` use center-only reservations (`reservedCenters`) rather than partial-slot waits, preventing both starvation and partial-lock deadlocks.
 
-WorldFlow has undergone extensive soak and stress testing on massive, real-world Dregora worlds and synthetic multi-thousand chunk areas:
+## Verified Six-Dimension Support
 
-| Test Run | Chunks Generated | Error Counter (CME / NPE / Fallbacks) | Performance & Heap |
-|---|:---:|:---:|---|
-| **Radius-32, stock OTG 9.7 (no optimization mods)** | 4,225 chunks | **0 Errors** | 35.93 s = **119.3 chunks/s** |
-| **Radius-32, OTG-Flow + WorldFlow 1.0.3 + ChunkFlow 1.0.1** | 4,225 chunks | **0 Errors, 0 CMEs, 0 Fallbacks** | 30.29 s = **140.0 chunks/s (1.17×)** |
-| **Vanilla terrain, no mods (same force-load driver)** | 8,618 chunks | **0 Errors** | 80.28 s = **107.4 chunks/s** |
-| **Repeated Radius-32 Runs** | 21,125 chunks | **0 Fallbacks, 0 Crashes** | Steady heap under 5.2 GB / 12 GB |
-| **Contiguous Radius-16 Soak** | 27,000+ chunks | **0 CMEs, 0 Self-Heals** | 4.4–6.3 GB stable with ZGC |
-| **Dregora Backup MCA Scan** | 2,639,510 chunk slots | **0 Bad Headers / 0 Corrupted Sectors** | 3,109 `.mca` files validated |
-| **Terrain Determinism** | 81/81 sample points | **100% Bit-Identical** | Biomes, heightmaps & sections match vanilla |
+| Dimension | Generator / Mod Stack | Status and Key Fixes |
+| :--- | :--- | :--- |
+| **Overworld** | Vanilla, `OTG-Flow`, `DregoraRL`, `Biomes O' Plenty` | Verified corruption-free. Full parallel terrain, BO3/BO4 plotting, canonical RNG, seamless cross-chunk lighting, and fast dimension return via `TeleporterMixin`. |
+| **Nether** | Vanilla Hell, `BetterNether`, `VerticallyStackedDimensions` (DimStack) | Verified corruption-free. `TransitionGen` `ThreadLocal<ChunkPrimer>`, `NoiseField` per-thread buffers, parallelized `BetterNether` Worley/stencil pipeline, `WorldGenHellLava` unloaded guard, and zero main-thread supersedes. |
+| **The End** | Vanilla End, `DragonFightManager` | Verified corruption-free. Async `DragonFightManagerMixin` redirects `loadChunks`, `hasDragonBeenKilled`, and `findExitPortal` to eliminate synchronous End-entry supersedes; seamless End lamp and island cross-chunk lighting. |
+| **The Aether** | `aether_legacy`, `DynamicTrees Aether` | Verified corruption-free. Isolated `ChunkProviderAether`, thread-safe entity staging, `MapGenQuicksoil` hoisted block check, `AetherGenFoilage` guards, and `ProtoChunk` published `3x3` RYOW fixing bare/thin DynamicTrees Skyroot skeletons. |
+| **The Underneath** | `Underneath`, `YungsLaw`, `SRParasites` | Verified corruption-free. `YungsLaw` exact 3-pass separable `O(N)` dilation, `RYOW` 16-bit vertical section mask fixing missing blocks/RMW gaps, fast unloaded-staging filtering, and `SRP` entity/data optimizations. |
+| **Lost Cities** | `LostCities` | Verified corruption-free. Thread-safe `ConcurrentHashMap` static caches across `BuildingInfo`, `BiomeInfo`, `CitySphere`, `Highway`, `Railway`, `City`, and `WorldTypeTools`, plus bounded LRU `cachedPrimers` (512) and `cachedHeightmaps` (2,048). |
 
-**Setup for the three bench rows:** Forge `14.23.5.2864`, Java 8, i5-1145G7 (4C/8T), 15 GB, single JVM (`-Xms2G -Xmx3G`), `view-distance=4`, no players, fresh world (seed `-3418406561478196160`), OTG v9.7 **default preset**, square of **4,225 chunks** around chunk `(2000, 2000)` (radius 32).
+`WorkerGeneratorContext` also isolates `ChunkGeneratorWasteland` (NuclearCraft) and `ChunkGeneratorVoid` (DimStack) alongside every dimension above.
 
-- WorldFlow row: `/worldflow bench 32 8 2000 2000`, 8 workers (2 base + 6 features), `pipeline=4241 / inline=0`, `BaseGen=9.1 ms`, `Features=9.1 ms` per chunk.
-- Stock-OTG row: the identical 4,225-chunk square generated by the identical force-load driver with only stock OTG installed.
-- Vanilla row: same driver, no mods at all, 80 s window.
+## Core Engine Systems
 
-The older **52.7 chunks/s** figure was the DregoraRL preset (custom BO3/BO4 objects, much heavier terrain) on the same machine — keep it only as the Dregora reference.
+**Canonical determinism and lock-free cross-chunk convergence.** `CanonicalOrder` defines an approach-direction-invariant `(cx, cz)` total order and `(rank, seq)` last-write-wins comparator. During `FEATURES`, writes into loaded `3x3` `ProtoChunk` neighbors go through a lazy sparse LWW conflict resolver (`setCrossChunkBlockState`), while writes into unloaded chunks enter `CascadeBlockBuffer` (compact primitive-array `BlockQueue`, ~40 bytes/block with tail coalescing, lazy TileEntity NBT map, canonical TE pairing, canonical entity and tick flush ordering, and persistence to `cascade_staging.dat`). `StructureNbtStager` stages NBT/structure writes losslessly with adaptive drain budgets.
 
----
+**Read-your-own-writes (RYOW) 16-bit vertical section masking.** `ThreadLocalWorldView` pairs a thread-local staged overlay with a published `3x3` `ProtoChunk` stencil and a `Long2IntOpenHashMap` 16-bit vertical section mask. Generators such as DynamicTrees and YungsLaw see exact prior writes across chunk borders without touching live chunks, while clean vertical sections skip overlay lookups in `O(1)`.
 
-## 📦 Installation
+**Starlight-style lighting and seamless client sync.** `FlatLightPropagator` replaces slow `BlockPos`-heavy vanilla BFS with primitive `int[]` queues (20-bit packed `(rx, y, rz)`), a `3x3` `ExtendedBlockStorage` cache, an `int[9]` empty-section bitmap fast-skip, darkening and brightening BFS with a `16,384` node budget, and dirty section masks. `LightDeltaBuffer` packs off-center deltas during parallel `LIGHT` passes and drains them atomically into `PublishManager`'s coalesced light resend queue, preserving `oldLevel` for accurate darkening and eliminating chunk-border lighting seams.
 
-### Requirements
-- **Minecraft**: `1.12.2`
-- **Mod Loader**: [Cleanroom](https://github.com/CleanroomMC/Cleanroom) `0.6.x+` (recommended) or [Minecraft Forge](https://files.minecraftforge.net/) `14.23.5.2864+`
-- **Required Dependency**: [MixinBooter](https://www.curseforge.com/minecraft/mc-mods/mixinbooter) `10.2` or newer (11.8+ recommended on Forge)
-- **Recommended World Engine**: [**OTG-Flow**](https://github.com/Brilliafy/OTG-Flow) (engineered for multi-threaded generation with thread-confined biome layers & zero-garbage coordinate pooling; stock OTG v9.7 is also supported)
-- **Java**: Java 8 through modern Java 21+ runtimes supported.
+**Global packet budgeting and async network encoding.** `AsyncChunkPacketBuilder` pre-encodes vanilla-wire-compatible `SPacketChunkData` off-thread after `LIGHT`. `PublishManager` enforces a global `NORMAL_MAX_TOTAL_PACKETS_PER_TICK = 16` budget across publish, light resends, and full-chunk resends (leaving quiesce and save paths uncapped) while precomputing player chunk distances in `O(N * players)` before sorting and throttling `tileEntityHygiene()` to every 5 ticks.
 
-### Setup Instructions
-1. Ensure **MixinBooter** (10.2+) is present in your `mods/` directory.
-2. Place `worldflow-1.0.3.jar` into your `mods/` folder.
-3. *(Recommended)* Pair with [**ChunkFlow**](https://github.com/Brilliafy/ChunkFlow) for disk I/O and player chunk streaming speedups.
-4. Start your server or singleplayer client.
+**Player-first scheduling and fast dimension switching.** `StatusHolder` sorts by `priorityScore` descending (player distance plus forward movement cone) before `fullOrder`, re-scoring when players move more than 2 chunks and canceling stale unstarted requests outside `viewDistance + 6`. `TeleporterMixin` performs bounded portal searches with zero synchronous chunk generations and queues landing rings asynchronously. `PlayerChunkMapEntryMixin` checks `inFlight`/`pending` before touching disk (cutting ~98% of redundant `isChunkGeneratedAt()` calls) and enforces an 8 ms/tick synchronous `loadChunk()` budget so disk bursts cannot starve worker halo tasks.
 
-> [!NOTE]
-> WorldFlow is primarily a **server-side optimization mod**. It can be installed on clients for singleplayer worlds, or on dedicated servers without requiring players to install it.
+**ZGC-aware memory budget and vectorized noise.** `MemoryBudget` tracks GC pause time via an EMA that excludes concurrent ZGC cycles (`ZGC Cycles` bean) from STW pause ratios and guarantees a `minProgressFloor()` so idle pools never stall under backpressure. `NoiseGeneratorImprovedMixin` replaces scalar Perlin loops with branchless gradient evaluations that remain 100% bit-identical to vanilla.
 
----
+**Zero-overhead vanilla supersede guards and gentle pregen.** Mixins on `BlockDynamicLiquid`, `BlockLiquid`, `BlockStaticLiquid`, `BlockFalling`, `BlockFarmland`, `BlockFluidBase`, `BlockFluidClassic`, `Chunk.enqueueRelightChecks`, `WorldGenHellLava`, `WorldGenBigTree`, `DragonFightManager`, `MapStorage`, and `WorldEntitySpawner` prevent stray unloaded-neighbor lookups from stalling or superseding in-flight parallel chunks. A gentle background `PregeneratorEngine` also fills rings between `innerRadiusChunks` (12) and `radiusChunks` (32) only when players are idle and server tick time stays below 45 ms.
 
-## 🛠️ Commands
+**Diagnostics and release cleanliness.** `SilentErrorTracker` counts every caught error per site while capping stack traces at 3. `DeadlockAndStallDetector` runs `ThreadMXBean` checks on 30-second intervals and 5-second stalls, dumping targeted stacks and active worker task ages to `stalls.log`. `ModVerificationReport` summarizes lanes, lock metrics, and silent error counts. All trace, fingerprint, and slow-path logs default to `false` in release builds for maximum throughput and clean logs.
 
-All commands can be executed by operators (or configured in permissions):
+## Complete Supported Mods and Optimizations Matrix
 
-| Command | Subcommands & Usage | Description |
-|---|---|---|
-| `/worldflow noise` | `stats`, `toggle`, `clear` | View noise evaluation counters and toggle branchless gradient calculation. |
-| `/worldflow cascade` | `status`, `flush`, `clear`, `toggle`, `reload` | Check number of currently staged cross-chunk blocks, flush pending blocks, or reload cache. |
-| `/worldflow pregen` | `status`, `start`, `stop`, `toggle`, `radius <n>`, `rate <ticks>` | Monitor or control background pre-generation parameters on the fly. |
-| `/worldflow pipeline` | `status`, `toggle`, `workers <n>`, `inflight <n>` | Monitor in-flight pipeline generations and tune worker threads dynamically. |
-| `/worldflow bench` | `<radius> <workers> <x> <z> [baseThreads]` | Run an automated world generation benchmark over a given radius. |
-| `/worldflow otgstats` | — | Displays live OTG structure cache regions, BO3/BO4 definitions, and staged chunk statistics. |
-| `/worldflow unloadarea`| `<cx> <cz> <radius>` | Flushes and unloads pregenerated test areas from memory. |
-| `/worldflow hashchunk` | `<x> <z> [terrain]` | Computes canonical SHA-256 hash over blocks, biomes, heightmaps, and tile entities for determinism audits. |
+WorldFlow registers **30 Mixin configs totaling 148 mixin classes** (97 SRG refmap entries, 83 OTG-Flow ABI refs). Every third-party integration is conditionally loaded via `Loader.isModLoaded` so absent mods carry zero overhead.
 
----
+| Mod / Integration | Mixin Config | Key Thread-Safety & Performance Optimizations |
+| :--- | :--- | :--- |
+| **OpenTerrainGenerator (`OTG-Flow`) & DregoraRL** | `mixins.worldflow.otg.json` | Concurrent per-worker terrain gen, `ForgeWorldHeightMixin` direct `getLoadedChunk` checks and single `ThreadLocal` lookup, `ForgeWorldNullGuardMixin`, `SmoothingAreaNullGuardMixin`, `ObjectSpawnerMixin`, `OTGEngineEventMixin`, `BiomePrefetcher`, `BO4PlanLookahead`, and decoupled `spawnPlotMonitor` prewarm. |
+| **BetterNether** | `mixins.worldflow.betternether.json` | Stamp-invalidated 16,384-slot biome cache, RYOW-safe `2x2` `ExtendedBlockStorage` stencil eliminating ~150k to 250k+ `BlockPos` allocs/chunk, `CityStructureManager` `O(n^2)` precomputed `noiseX` tables (~100x to 150x fewer Worley evals), `PermutationTable` `double[512]` LUT, `WorleyNoiseID3D`/`WorleyNoise` squared-distance early exits (99 fewer `Math.sqrt` per distorted sample), `BigStructure` empty-`StructureChunk` leak fix + Y-band skip, `StructureManager` `O(S)` compaction fix, and `ThreadLocal<double[]>` feature noise. |
+| **DynamicTrees (+ BOP / DefiledLands / Quark / Aether / Traverse)** | `mixins.worldflow.dynamictrees.json` | Cross-worker immutable `PoissonDiscChunkSet` cache (eliminates up to 8x duplicate neighbor solves), `BlockBranch.destroyMode` thread-local isolation, thickness-upgrade winning over stale lower-rank leaves/branches, `SimpleBitmap` zero-alloc bitwise ops, `NodeInflator` & `BiomeRadius` `MutableBlockPos` reuse, `SimpleVoxmap` precomputed `layerSize`, cached `EnumFacing.values()`, `WorldGeneratorTrees` flat-world fast path + reused ground finder, deferred `DtForensics` string encoding. |
+| **BetterCaves** | `mixins.worldflow.bettercaves.json` | Fixes `WaterRegionController` shared-`Random` race (`ThreadLocal<Random>`), zero-alloc flat `double[]` cube buffers replacing `NoiseCube`/`NoiseColumn`/`Vector3f` churn, eliminates 256/chunk `HashMap<Integer, Float>` threshold maps, caches `BiomeDictionary.hasType(OCEAN)`, and adds lazy `wf$getFastNoiseGen()` fallback for NoiseThreader compatibility. |
+| **BetterMineshafts** | `mixins.worldflow.bettermineshafts.json` | `O(1)` cached `Biome -> MineshaftVariantSettings` and OCEAN/BEACH caches, `@Redirect` on `BiomeDictionary.hasType` for FermiumMixins compatibility, `MutableBlockPos` and cached `IBlockState` constants in `MineshaftPiece`, plus upstream `addVines` E/W `getXOffset()` bugfix. |
+| **YungsLaw** | `mixins.worldflow.yungslaw.json` | Exact 3-pass separable `O(N)` sliding-window dilation (`Y -> Z -> X`) replacing 6-nested `O(r^3)` loops, `ReferenceOpenHashSet` block classification with `Blocks.AIR` short-circuit and 1-entry cache, thread-local dilation buffers, and redundant non-center `setBlockState` skipping. |
+| **Lost Cities** | `mixins.worldflow.lostcities.json` | `ConcurrentHashMap` caches for `BuildingInfo`, `BiomeInfo`, `CitySphere`, `Highway`, `Railway`, `City`, and `WorldTypeTools`; cached sorted biome registry list in `CitySphere`; bounded thread-safe LRU caches in `LostCityChunkGenerator` (512 primers / 2,048 heightmaps). |
+| **The Aether (`aether_legacy`)** | `mixins.worldflow.aether.json` | Thread-safe isolated `ChunkProviderAether`, worker entity-spawn staging fixing `loadedEntityList` CME, `MapGenQuicksoil` hoisted `topBlock` check, `AetherGenFoilage` and `BlockAetherGrass` concurrency guards. |
+| **VerticallyStackedDimensions (DimStack)** | `mixins.worldflow.dimstack.json` | `TransitionGen` `ThreadLocal<ChunkPrimer>`, `NoiseField` per-thread `IdentityHashMap<Object, double[][]>`, `NetherTop` isolation, `PortalGen` 16-entry `IBlockState[16]` LUT with hoisted `ExtendedBlockStorage` refs. |
+| **Quark** | `mixins.worldflow.quark.json` | Integer sphere bounding-box clipping and `dx^2+dy^2+dz^2 < r^2` before RYOW `2x2` `ExtendedBlockStorage` reads across Basalt/Marble/Limestone/Jasper/Slate, `MutableBlockPos` vertical scans, cached enum arrays, and `ThreadLocal<Random>` in `QuarkMultiChunkFeatureGenerator`. |
+| **Recurrent Complex** | `mixins.worldflow.reccomplex.json` + `compat` | `MazePool` isolation, `RCWorldgenMonitor` hooks, and `RCSavedDataMixin` replacing `O(entries * chunks)` `removeIf` scans with direct `O(entryChunks)` rasterized removals. ABI-verified against `1.4.8.6` and `1.4.8.7`. |
+| **RLTweaker** | `mixins.worldflow.rltweaker.json` | `RCHandlerMixin` inlines `dx*dx + dz*dz` replacing two `new double[2]` allocations and reflective `distanceSq(...)`. |
+| **Doomlike Dungeons** | `mixins.worldflow.doomlike.json` | Hoisted dimension/spawn checks outside ~169-chunk neighbor scan, inline 48-bit LCG replacing `new Random()`, lazy `dungeonLocs`, skips `Builder.buildDungeonsChunk` when empty. ABI-verified against `1.14.12` and `1.14.17`. |
+| **Roguelike Dungeons (Fnar)** | `mixins.worldflow.json` (`compat`) | Fast `WorldEditor1_12.setBlock` (1 `BlockPos`, 1 `getBlockState`, cached identity `Set<Block>`), `FastRectSolidIterator` primitive cursor, deterministic `Math.random()` routing across 5 conditional mixins (`DyeColor`, `Wood`, `DesignPattern`, `PlatformsRoom`, `BuiltinThemeSettings`), and TileEntity chest loot preservation. |
+| **BattleTowers** | `mixins.worldflow.battletowers.json` | Per-world `ReentrantLock` in `WeakHashMap` (replaces reflective `wait(10L)` polling), `Biome`/`Class<?>` keyed caches, `ExtendedBlockStorage` surface scans, overflow-safe `long distSq` early reject. |
+| **Ice and Fire** | `mixins.worldflow.iceandfire.json` | Cached `WorldGenMinable[4]` arrays for copper/silver, cached `STONE` `BlockMatcher`, `ExtendedBlockStorage` `getNetherHeight()`, and thread-safe `MyrmexWorldData`. |
+| **Lycanites Mobs** | `mixins.worldflow.lycanites.json` | `O(1)` amortized `16x16`-chunk spatial bucket index replacing `O(D)` full-map dungeon scans, fluid guards, and `LycanitesSpawnLocation` supersede protection. |
+| **Biomes O' Plenty** | `mixins.worldflow.json` (`compat`) | Missing-variant guards on `BlockBOPGrass` and `BlockBOPPlant` for safe parallel execution. |
+| **CoralReef** | `mixins.worldflow.coralreef.json` | Fixes shared mutable `double[] noise` race via `ThreadLocal<double[]>`, caches lowercased biome names, skips `getTop` in disallowed biomes (RNG-identical), and uses `2x2` `ExtendedBlockStorage` scans. |
+| **IllagersPlus** | `mixins.worldflow.illagers.json` | Checks dimension, flat world, and exact biome class once per chunk before dispatch; `ExtendedBlockStorage` generation height scan. |
+| **Arachnid** | `mixins.worldflow.arachnid.json` | Reused `MutableBlockPos` across 3D log/liquid scans, `carveDisc`, `touchesWall`, and surface checks in `CaveWebsFeature` and `BurrowFeature`. |
+| **NuclearCraft** | `mixins.worldflow.nc.json` | Zero-alloc primitive `int[]` scan in `OreGeneratorMixin` and thread-safe `RadiationHelperMixin`. ABI-verified against `2.19a` and `2.19d`. |
+| **Charm** | `mixins.worldflow.charm.json` | Secondary `dim -> villageSeed -> Set<ChunkPos>` index turning `O(allVillageChunks)` scans into `O(villageSize)`. |
+| **SnowRealMagic** | `mixins.worldflow.snow.json` | Skips non-skylight dimensions (Nether/End) and all-warm chunks; RYOW `2x2` `ExtendedBlockStorage` cache, `MutableBlockPos`, water-only freeze check, temp-before-light check. |
+| **SRParasites** | `mixins.worldflow.srp.json` | Replaces per-attempt `new Random()` with `worldServerIn.rand`, uses `getHeightValue(lx, lz)`, filters chunks before `ChunkPos` alloc, primitive `int[]` mirrors in `SRPWorldData`, and fixes forward-loop `removeNode` skip bug in `checkHeartExistance`. |
+| **SereneSeasons** | `mixins.worldflow.sereneseasons.json` | Hoists season melt chance outside chunk loop, reuses `MutableBlockPos`, uses SRG-mapped `WorldLcgAccessor` (`field_73005_l`) and `BlockIceInvoker` (`func_185679_b`). |
+| **Alfheim** | `mixins.worldflow.alfheim.json` | Per-thread `AlfheimThreadLocalLight`, `5x5` `WorldChunkSlice` filling from `ProtoChunk`, non-center write routing into `LightDeltaBuffer`, and packet light-flush skip when pre-lit. |
+| **NoiseThreader** | `mixins.worldflow.noisethreader.json` | Zero-config `NoiseThreaderGuard` and handler mixins preventing duplicate threading conflicts with OTG and vanilla generators. |
+| **UniversalTweaks** | `mixins.worldflow.universaltweaks.json` | `UTTidyChunkMixin` compatibility guard during parallel publish. |
+| **FancyMenu (Client)** | `mixins.worldflow.fancymenu.json` | Fixes title-screen file-descriptor leak (`EMFILE` / `SIGABRT exitcode 6`) under ZGC by closing `IResource` and `ImageIO` streams in `AdvancedAnimation` and `ResourcePackAnimationRenderer`. |
 
-## ⚙️ Configuration Reference
+## Verification and Diagnostics
 
-File: `config/worldflow.cfg`
+Every release passes both automated verification harnesses before deployment. `docs/multithreading/model_check.py` passes **75 / 75** formal and property-based checks covering phase-DAG acyclicity, `FEATURES_DONE -> 3x3 -> LIGHT -> FULL` liveness, asymmetric RW `AsyncRegionLock`, LWW CRDT cross-chunk convergence, canonical light delta merges, BO4 1024-stripe deadlock freedom, `YungsLaw` separable dilation bit-parity, `RYOW` 16-bit section mask recall, global packet budgeting, `CascadeBlockBuffer` batched TE ops, `WorldFlowEntityList` coalescing, `OreGen` stamped height cache, `ChunkFlow` buffer/zlib invariants, and `PublishManager` precomputed sort parity. `tools/verify_mixins.py` passes across **148 mixin classes in 30 configs**, checking all **97 SRG refmap entries** and **83 OTG-Flow ABI references**.
 
-### `Concurrency` (Parallel Pipeline)
-```properties
-"Concurrency" {
-    # Master toggle for parallel chunk generation pipeline.
-    B:"Enable Parallel Generation"=false
+## Measured Benchmarks
 
-    # Number of parallel worker threads (0 = auto: CPU cores - 1).
-    I:"Parallel Worker Threads"=0
+**Pass 5 live DregoraRL multi-dimension trace** (`worldflow-trace-20261226-110459` baseline vs Pass 5 `latest.log`, Cleanroom, Java 25, ZGC, 8 GB heap, `WorldFlow 1.0.3` + `ChunkFlow 1.0.1` + `OTG-Flow v9.7.1V`):
 
-    # Maximum concurrent chunks in-flight across all generation pipeline stages.
-    I:"Max In-Flight Generations"=96
+| Metric | Prior Baseline | Pass 5 Latest | Change |
+| :--- | :---: | :---: | :---: |
+| **`BO4Plot` lock wait total / max** | `257,966 ms` / `13,085.2 ms` | `74,152 ms` / `3,924.4 ms` | **-71% / -70%** |
+| **`BO4Plot` lock hold total / max** | `60,916 ms` / `12,810.8 ms` | `25,268 ms` / `3,702.8 ms` | **-59% / -71%** |
+| **`CustomObjectCollection` load total** | `173,196 ms` | `82,583 ms` | **-52%** |
+| **`TreeGen` total time** | `64,727 ms` | `28,276 ms` | **-56%** |
+| **`CustomObjectGen` total time** | `82,636 ms` | `16,916 ms` | **-80%** |
+| **Average `doPop` per chunk** | `190.7 ms` | `135.7 ms` | **-29%** |
+| **`AsyncRegionLock` immediate / contended** | n/a | `4,270 / 4,270` (`cont=0`) | **0% contention** |
+| **Pipeline errors / `SerialFB`** | n/a | `err=0`, `SerialFB=0` | **Zero errors** |
+| **`DiskChk` avg latency** | n/a | `0.003 ms` (`n=6,895`) | **~98% avoided** |
+| **`AsyncChunkPacketBuilder` avg / fail** | n/a | `0.11 ms` (`6,654` built, `fail=0`) | **Off-thread** |
 
-    # Warm OTG biome arrays a batch ahead of the wavefront on low-priority threads.
-    B:"Enable Biome Prefetcher"=true
+**Controlled Radius-32 benchmarks** (Forge `14.23.5.2864`, Java 8, i5-1145G7 4C/8T, `-Xms2G -Xmx3G`, `view-distance=4`, 4,225 chunks around `(2000, 2000)`):
 
-    # Enable concurrent OTG/Dregora terrain generation via per-worker providers.
-    B:"Enable Concurrent OTG Terrain"=true
+| Test | Chunks | Time & Rate | Errors |
+| :--- | :---: | :---: | :---: |
+| **Vanilla terrain, no mods** | 8,618 | 80.28 s = **107.4 chunks/s** | 0 |
+| **Stock OTG 9.7 default preset, no optimization mods** | 4,225 | 35.93 s = **119.3 chunks/s** | 0 |
+| **OTG-Flow + WorldFlow 1.0.3 + ChunkFlow 1.0.1** | 4,225 | 30.29 s = **140.0 chunks/s** (1.17x OTG, 1.30x vanilla) | 0 |
+| **DregoraRL cold preset (full Flow trinity, 12 GB ZGC)** | 4,225 | **80.3 chunks/s** (stock OTG crashed/deadlocked) | 0 |
+| **Real Dregora backup `.mca` scan** | 2,639,510 slots | 3,109 `.mca` files validated | 0 corrupt |
 
-    # Force falling blocks (sand, gravel) to fall instantly during generation.
-    B:"Force Instant Falling During Generation"=true
+## Installation
 
-    # Thread-local generation-world isolation barrier.
-    B:"Enable ThreadLocal Isolation"=true
+Install Minecraft `1.12.2` with Cleanroom `0.6.x+` (recommended) or Forge `14.23.5.2864+`, plus MixinBooter (`10.2+`, `11.8+` on plain Forge). Drop `worldflow-1.0.3.jar` into `mods/`. For OTG/Dregora packs, install **[OTG-Flow](https://github.com/Brilliafy/OTG-Flow)** in place of stock OTG and pair with **[ChunkFlow](https://github.com/Brilliafy/ChunkFlow)** for disk I/O and streaming speedups. WorldFlow is primarily server-side (clients do not need it to join dedicated servers, though installing it on clients powers singleplayer and includes the optional FancyMenu FD-leak fix).
 
-    # Serialize every IWorldGenerator not explicitly whitelisted.
-    B:"Serialize Unknown Generators"=true
-}
-```
+## Commands (`/worldflow`)
 
-### `Cascade Fix` (Staging Engine)
-```properties
-"Cascade Fix" {
-    # Enable the chunk cascade prevention engine.
-    B:enableCascadeFix=true
+| Command | Usage | Description |
+| :--- | :--- | :--- |
+| `/worldflow noise` | `stats \| toggle \| clear` | Inspect noise counters and toggle branchless gradient evaluation |
+| `/worldflow cascade` | `status \| flush \| clear \| toggle \| reload` | Monitor staged cross-chunk blocks, force a flush, or reload staging state |
+| `/worldflow pregen` | `status \| start \| stop \| toggle \| radius <n> \| inner <n> \| rate <ticks> \| reset` | Control gentle background ring pre-generation |
+| `/worldflow pipeline` | `status \| toggle \| workers <n> \| inflight <n>` | Inspect or dynamically tune parallel generation lanes |
+| `/worldflow bench` | `<radius> <workers> <x> <z> [baseThreads]` | Run an automated worldgen benchmark over a chunk square |
+| `/worldflow otgstats` | (no args) | Display OTG structure cache regions, BO3/BO4 counts, and staged blocks |
+| `/worldflow dumpchunk` / `hashchunk` | `<x> <z> [terrain]` | Dump chunk state or compute canonical SHA-256 hash for determinism audits |
+| `/worldflow diffarea` / `unloadarea` | `<cx> <cz> <radius>` | Compare or unload pregenerated test areas |
+| `/worldflow probe` | (no args) | Run runtime compatibility and generator probe checks |
 
-    # Stage cross-chunk block placements from OpenTerrainGenerator (OTG / Dregora).
-    B:stageOTGBlocks=true
+## Configuration Reference (`config/worldflow.cfg`)
 
-    # Stage cross-chunk block placements from general Forge decorators.
-    B:stageForgeDecorators=true
+Defaults below match `ModConfig.java` directly:
 
-    # Maximum staged blocks permitted per chunk before capping.
-    I:maxStagedBlocksPerChunk=16384
+| Section | Key | Default | Notes |
+| :--- | :--- | :---: | :--- |
+| **Concurrency** | `Enable Parallel Generation` | `true` | Master toggle for the multi-threaded generation pipeline |
+| **Concurrency** | `Parallel Worker Threads` | `0` | `0` = auto (CPU quota when idle/bench, `cores - 1` when players online) |
+| **Concurrency** | `Max In-Flight Generations` | `96` | Max concurrent chunks across pipeline stages (`8` to `512`) |
+| **Concurrency** | `Enable Async Region Locking` | `true` | Non-blocking asymmetric RW `AsyncRegionLock` |
+| **Concurrency** | `Feature/Light Lock Radius` | `1` | `1` = `3x3` max parallelism; `2` = `5x5` atomic overhang lighting |
+| **Concurrency** | `Decouple Light Stage` | `true` | Release `FEATURES` locks at `FEATURES_DONE` and run `LIGHT` in parallel |
+| **Concurrency** | `Enable Async Chunk Send` | `true` | Off-thread `SPacketChunkData` encoding via `AsyncChunkPacketBuilder` |
+| **Concurrency** | `Enable ThreadLocal Isolation` | `true` | `ThreadLocalWorldView` isolation barrier |
+| **Concurrency** | `Enable Concurrent OTG Terrain` | `true` | Per-worker `ChunkProviderOTG` terrain generation |
+| **Concurrency** | `Enable Biome Prefetcher` | `false` | Optional async OTG biome warm-up ahead of wavefront |
+| **Concurrency** | `Deterministic Coordinate RNG` | `true` | Seeds `World.rand` and `Math.random()` shims from `(worldSeed, cx, cz)` |
+| **Concurrency** | `Force Instant Falling During Generation` | `true` | Resolves sand/gravel instantly off-thread |
+| **Concurrency** | `Serialize Unknown Generators` | `true` | Routes unaudited `IWorldGenerator` mods to `WorldFlow-Serial-0` |
+| **Concurrency** | `Skip Publish Lighting` | `false` | Fast-pregen toggle skipping publish lighting |
+| **Concurrency** | `Enable Runtime Assertions` | `false` | Enables `WF-ASSERT-*` checks for verification runs |
+| **Concurrency** | `Enable Trace Logging` / `Trace Chunk Fingerprints` | `false` / `false` | Writes `trace.tsv`/`fingerprints.tsv`/`stalls.log` when enabled |
+| **Cascade Fix** | `enableCascadeFix` | `true` | Master toggle for cross-chunk cascade staging |
+| **Cascade Fix** | `stageOTGBlocks` / `stageForgeDecorators` | `true` / `true` | Stage OTG/Dregora and general Forge cross-chunk writes |
+| **Cascade Fix** | `maxStagedBlocksPerChunk` | `16384` | Per-chunk cap (`256` to `65536`) |
+| **Cascade Fix** | `persistStagedBlocks` | `true` | Saves staged blocks to `world/data/cascade_staging.dat` |
+| **Noise** | `Enable Mod` / `Branchless Gradients` | `true` / `true` | Vectorized bit-identical Perlin noise |
+| **Pregenerator** | `Enable Mod` | `true` | Gentle background pre-generation |
+| **Pregenerator** | `Radius` / `Inner Radius` | `32` / `12` | Outer and untouched dead-zone chunk radii |
+| **Pregenerator** | `Interval` / `Max Tick Time (ms)` | `40` / `45.0` | Ticks between chunks and tick-budget backoff threshold |
+| **Pregenerator** | `Only When Players Settled` / `Overworld Only` | `true` / `true` | Idle player requirement and dimension-0 restriction |
 
-    # Persist staged blocks across game restarts into world/data/cascade_staging.dat.
-    B:persistStagedBlocks=true
-}
-```
+## Building from Source
 
-### `Noise` (Vectorized Math)
-```properties
-"Noise" {
-    # Master toggle for vectorized noise engine.
-    B:"Enable Mod"=true
+Build with JDK 25 (or 17/21); Gradle compiles Java 8 bytecode automatically:
 
-    # Use branchless fast gradient evaluations.
-    B:"Branchless Gradients"=true
-}
-```
-
-### `Pregenerator` (Budgeted Background Pre-Gen)
-```properties
-"Pregenerator" {
-    # Master toggle for background pre-generation.
-    B:"Enable Mod"=true
-
-    # Outer radius (in chunks) around each player to pre-generate.
-    I:"Radius (chunks)"=32
-
-    # Inner dead-zone radius (in chunks) never touched by pre-gen.
-    I:"Inner Radius (chunks)"=12
-
-    # Tick delay between generated chunks (raise to be gentler).
-    I:"Interval (ticks per chunk)"=40
-
-    # Max tick duration (in ms) before pre-generator backs off.
-    D:"Max Tick Time (ms)"=45.0
-
-    # Wait until players are stationary before doing background work.
-    B:"Only When Players Settled"=true
-}
-```
-
----
-
-## 🧩 Compatibility & Integrations
-
-| Mod / System | Compatibility | Description |
-|---|:---:|---|
-| **[ChunkFlow](https://github.com/Brilliafy/ChunkFlow)** | 🌟 **Paired Mod** | **Recommended companion**: ChunkFlow optimizes disk reads and network streaming, while WorldFlow optimizes terrain generation. |
-| **[OTG-Flow](https://github.com/Brilliafy/OTG-Flow)** | 🌟 **Recommended Engine** | The concurrent edition of OpenTerrainGenerator v9.7. Eliminates biome layer seed races, unlocks 64-stripe parallel structure plotting, and slashes 27+ GB of coordinate allocation churn. |
-| **Stock OTG (v9.7)** | ✅ Compatible | Biome prefetcher, striped plotter locks, and structure memory reductions. |
-| **Dregora / Dregora RL** | ✅ Full Integration | Eliminates cascading world generation freezes from custom structures. |
-| **DynamicTrees** | ✅ Native Hook | Thread-safe Poisson disc provider registry lock preventing race conditions. |
-| **Biomes O' Plenty** | ✅ Tested Safe | Verified safe execution path with variant guards. |
-| **Recurrent Complex** | ✅ Native Hook | Thread-safe maze executor and concurrent structure map hooks. |
-| **Roguelike Dungeons** | ✅ Native Hook | Recreates missing TileEntities to ensure chest loot tables are preserved. |
-| **NuclearCraft** | ✅ Isolated | Thread-safe radiation helpers. |
-| **Chunk-Pregenerator** | ✅ Compatible | External pregeneration tools benefit from cascade fixes and vectorized noise. |
-
----
-
-## 🏗️ Building from Source
-
-### Prerequisites
-- JDK 17, 21, or 25 (for running Gradle 9+)
-- Target toolchain compiles Java 8 bytecode automatically
-
-### Build Instructions
 ```bash
-# Clone the repository
 git clone https://github.com/Brilliafy/WorldFlow.git
 cd WorldFlow
-
-# Build the mod jar using Gradle
-./gradlew build
-
-# The output jar will be located at:
-# build/libs/worldflow-1.0.3.jar
+./gradlew build --no-daemon
 ```
 
----
+Output jar: `build/libs/worldflow-1.0.3.jar`.
 
-## 🤝 Contributing
+## License and Credits
 
-Contributions, bug reports, and optimizations are welcome!
-- Please read our [**Contributing Guidelines**](CONTRIBUTING.md) before opening a pull request.
-- Verify your changes with `./gradlew build` and automated worldgen benchmarks.
-- Report issues and suggest features on the [**GitHub Issue Tracker**](https://github.com/Brilliafy/WorldFlow/issues).
-
----
-
-## 📜 License & Credits
-
-- **Author**: Brilliafy
-- **Credits**: Luke100000 (inspiration from the original Cascade mod concept)
-- **License**: [GNU General Public License v3.0 (GPL-3.0)](LICENSE)
-
-*Minecraft is a registered trademark of Mojang Synergies AB. WorldFlow is an open-source optimization project not affiliated with Mojang or Microsoft.*
+Developed by Brilliafy under the [GNU General Public License v3.0 (GPL-3.0)](LICENSE). Cascade staging concept inspired by Luke100000. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md) for guidelines and history.

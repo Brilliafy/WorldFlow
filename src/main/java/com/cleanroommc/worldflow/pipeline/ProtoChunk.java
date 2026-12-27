@@ -89,18 +89,28 @@ public class ProtoChunk {
             boolean allowDtUpgrade = false;
             if (prev != null && !CanonicalOrder.wins(sourceCanonicalRank, writeSeq, prev[0], prev[1])) {
                 // Allow DynamicTrees BlockBranch thickness upgrades (e.g. radius 1 -> 8) over
-                // non-solid blocks or thinner same-block branches so a higher-canonical-rank
-                // neighbor cannot silently clip a crossing tree's trunk during NodeInflator.
-                if (com.cleanroommc.worldflow.debug.DtForensics.isInsideJoCode()
-                        && live != null
-                        && com.cleanroommc.worldflow.debug.DtForensics.isDtBranchState(state)) {
-                    IBlockState existing = live.getBlockState(pos);
-                    if (existing.getBlock() == state.getBlock()) {
-                        allowDtUpgrade = state.getBlock().getMetaFromState(state)
-                                > existing.getBlock().getMetaFromState(existing);
-                    } else {
-                        allowDtUpgrade = existing.getMaterial().isReplaceable()
-                                || existing.getBlock().isLeaves(existing, this.world, pos);
+                // replaceable blocks (including Block.isReplaceable plants like BOP deadleafpile
+                // whose Material.PLANTS.isReplaceable() is false), leaves, or thinner same-block
+                // branches so a higher-canonical-rank neighbor cannot clip a crossing tree trunk
+                // into a floating radius-1 skeleton. Also allow rooty dirt over plain soil.
+                if (com.cleanroommc.worldflow.debug.DtForensics.isInsideJoCode() && live != null) {
+                    if (com.cleanroommc.worldflow.debug.DtForensics.isDtBranchState(state)) {
+                        IBlockState existing = live.getBlockState(pos);
+                        if (existing.getBlock() == state.getBlock()) {
+                            allowDtUpgrade = state.getBlock().getMetaFromState(state)
+                                    > existing.getBlock().getMetaFromState(existing);
+                        } else {
+                            allowDtUpgrade = existing.getMaterial().isReplaceable()
+                                    || existing.getBlock().isReplaceable(this.world, pos)
+                                    || existing.getBlock().isLeaves(existing, this.world, pos);
+                        }
+                    } else if (com.cleanroommc.worldflow.debug.DtForensics.isDtRootyState(state)) {
+                        IBlockState existing = live.getBlockState(pos);
+                        net.minecraft.block.Block blk = existing.getBlock();
+                        allowDtUpgrade = blk == net.minecraft.init.Blocks.GRASS
+                                || blk == net.minecraft.init.Blocks.DIRT
+                                || blk == net.minecraft.init.Blocks.MYCELIUM
+                                || blk == net.minecraft.init.Blocks.SAND;
                     }
                 }
                 if (!allowDtUpgrade) {

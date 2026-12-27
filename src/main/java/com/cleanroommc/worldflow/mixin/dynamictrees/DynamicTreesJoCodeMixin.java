@@ -272,7 +272,7 @@ public abstract class DynamicTreesJoCodeMixin {
         return props.getDynamicLeavesState(hydro);
     }
 
-    @Inject(method = "setBlockForGeneration", at = @At("RETURN"), remap = false)
+    @Inject(method = "setBlockForGeneration", at = @At("RETURN"), cancellable = true, remap = false)
     private void worldflow$traceForkBlock(World world, Species species, BlockPos pos,
                                           EnumFacing dir, boolean careful,
                                           CallbackInfoReturnable<Boolean> cir) {
@@ -284,7 +284,15 @@ public abstract class DynamicTreesJoCodeMixin {
         if (pos != null && (((pos.getX() >> 4) != f.centerCx) || ((pos.getZ() >> 4) != f.centerCz))) {
             f.crossChunk = true;
         }
-        if (Boolean.TRUE.equals(cir.getReturnValue())) {
+        boolean failed = Boolean.TRUE.equals(cir.getReturnValue());
+        // If setRadius was silently dropped (e.g. rejected by canonical LWW against a truly
+        // non-replaceable block in a neighbor chunk), stop this fork immediately instead of
+        // continuing upward to emit a floating headless skeleton.
+        if (!failed && pos != null && world != null && TreeHelper.getBranch(world.getBlockState(pos)) == null) {
+            failed = true;
+            cir.setReturnValue(Boolean.TRUE);
+        }
+        if (failed) {
             if (!f.forkDisabled) {
                 f.forkDisabled = true;
                 String blk = "null";
