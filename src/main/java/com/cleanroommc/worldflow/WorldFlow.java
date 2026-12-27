@@ -16,7 +16,7 @@ import org.apache.logging.log4j.Logger;
         name = WorldFlow.MOD_NAME,
         version = WorldFlow.VERSION,
         acceptableRemoteVersions = "*",
-        dependencies = "required-after:openterraingenerator"
+        dependencies = "required-after:openterraingenerator;required-after:chunkflow"
 )
 public class WorldFlow {
 

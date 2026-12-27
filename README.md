@@ -1,3 +1,16 @@
+> [!WARNING]
+> ### HARD MUTUAL DEPENDENCY, EXCLUSIVE TARGET & EXPERIMENTAL DISCLAIMER
+> **Project status: indefinite hiatus** (no longer actively maintained, though all previously reported chunk/dimension corruption issues are resolved and performance is solid).
+>
+> **All three Flow mods MUST be installed together — removing any one prevents startup.**
+> - **[WorldFlow](https://github.com/Brilliafy/WorldFlow)** (`worldflow`) **REQUIRES** both **[OTG-Flow](https://github.com/Brilliafy/OTG-Flow)** (`openterraingenerator`) and **[ChunkFlow](https://github.com/Brilliafy/ChunkFlow)** (`chunkflow`).
+> - **[OTG-Flow](https://github.com/Brilliafy/OTG-Flow)** and **[ChunkFlow](https://github.com/Brilliafy/ChunkFlow)** both **REQUIRE** **WorldFlow** (and stock `OpenTerrainGenerator 9.7` is rejected at startup).
+> - **Enforced in JAR:** Forge loads them in an acyclic DAG (`openterraingenerator` -> `chunkflow` -> `worldflow`) via `required-after`, and runtime `FMLPreInitializationEvent` checks fail cleanly via `MissingModsException` if any companion is missing.
+>
+> **Made EXCLUSIVELY for `RLCraft Dregora v1.2.0-beta-3.1`.**
+>
+> **ALWAYS BACK UP YOUR WORLDS before installing or updating.** Tested across **Overworld, Nether, The End, Lost Cities, The Aether, and The Underneath**, but still **should be considered experimental**.
+
 <div align="center">
 
 <table style="display: inline-table; border: 1px solid #3b82f6; border-radius: 8px; background-color: rgba(59, 130, 246, 0.08); padding: 8px 16px; margin: 12px auto;">
@@ -26,7 +39,7 @@
 [![Version](https://img.shields.io/badge/Release-v1.0.3-brightgreen.svg?style=flat-square)](https://github.com/Brilliafy/WorldFlow/releases)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue.svg?style=flat-square)](LICENSE)
 [![MixinBooter](https://img.shields.io/badge/Requires-MixinBooter%2010.2+-purple.svg?style=flat-square)](https://www.curseforge.com/minecraft/mc-mods/mixinbooter)
-[![ModelChecks](https://img.shields.io/badge/Formal%20Checks-75%20%2F%2075%20Pass-success.svg?style=flat-square)](#verification-and-diagnostics)
+[![ModelChecks](https://img.shields.io/badge/Formal%20Checks-79%20%2F%2079%20Pass-success.svg?style=flat-square)](#verification-and-diagnostics)
 
 </div>
 
@@ -86,7 +99,7 @@ Unlike naive thread pools that serialize entire regions or risk torn cross-chunk
 
 ## Complete Supported Mods and Optimizations Matrix
 
-WorldFlow registers **30 Mixin configs totaling 148 mixin classes** (97 SRG refmap entries, 83 OTG-Flow ABI refs). Every third-party integration is conditionally loaded via `Loader.isModLoaded` so absent mods carry zero overhead.
+WorldFlow registers **30 Mixin configs totaling 148 mixin classes** (99 SRG refmap entries, 83 OTG-Flow ABI refs). Every third-party integration is conditionally loaded via `Loader.isModLoaded` so absent mods carry zero overhead.
 
 | Mod / Integration | Mixin Config | Key Thread-Safety & Performance Optimizations |
 | :--- | :--- | :--- |
@@ -123,7 +136,9 @@ WorldFlow registers **30 Mixin configs totaling 148 mixin classes** (97 SRG refm
 
 ## Verification and Diagnostics
 
-Every release passes both automated verification harnesses before deployment. `docs/multithreading/model_check.py` passes **75 / 75** formal and property-based checks covering phase-DAG acyclicity, `FEATURES_DONE -> 3x3 -> LIGHT -> FULL` liveness, asymmetric RW `AsyncRegionLock`, LWW CRDT cross-chunk convergence, canonical light delta merges, BO4 1024-stripe deadlock freedom, `YungsLaw` separable dilation bit-parity, `RYOW` 16-bit section mask recall, global packet budgeting, `CascadeBlockBuffer` batched TE ops, `WorldFlowEntityList` coalescing, `OreGen` stamped height cache, `ChunkFlow` buffer/zlib invariants, and `PublishManager` precomputed sort parity. `tools/verify_mixins.py` passes across **148 mixin classes in 30 configs**, checking all **97 SRG refmap entries** and **83 OTG-Flow ABI references**.
+Every release passes both automated verification harnesses before deployment. `docs/multithreading/model_check.py` passes **79 / 79** formal and property-based checks covering phase-DAG acyclicity, `FEATURES_DONE -> 3x3 -> LIGHT -> FULL` liveness, asymmetric RW `AsyncRegionLock`, LWW CRDT cross-chunk convergence, canonical light delta merges, BO4 1024-stripe deadlock freedom, `YungsLaw` separable dilation bit-parity, `RYOW` 16-bit section mask recall, global packet budgeting, `CascadeBlockBuffer` batched TE ops, `WorldFlowEntityList` coalescing, `OreGen` stamped height cache, `ChunkFlow` buffer/zlib invariants, `PublishManager` precomputed sort parity, radial spawn-burst monotonicity (`r <= 16`), priority-ordered `lightLane`/`baseLane` preemption, per-dimension deferred lock isolation, and `parkedFeaturesDoneSet`/`publishableSet` parity. `tools/verify_mixins.py` passes across **148 mixin classes in 30 configs**, checking all **99 SRG refmap entries** and **83 OTG-Flow ABI references**.
+
+Latest scheduler upgrades also include `SpawnBurstCoordinator` (initial radial spawn-burst starting strictly at player chunk `ring 0` and expanding outward to `min(viewDistance, 6)` with 15s timeout fallback), priority-ordered `lightLane`/`baseLane` with `LongAdder` counters, per-dimension deferred lock queues with `ThreadLocal` scratch buffers, `O(worlds * players)` priority refresh, O(1) `inPublishQueue` guard, and same-tick admission refill after publishing.
 
 ## Measured Benchmarks
 
@@ -154,7 +169,12 @@ Every release passes both automated verification harnesses before deployment. `d
 
 ## Installation
 
-Install Minecraft `1.12.2` with Cleanroom `0.6.x+` (recommended) or Forge `14.23.5.2864+`, plus MixinBooter (`10.2+`, `11.8+` on plain Forge). Drop `worldflow-1.0.3.jar` into `mods/`. For OTG/Dregora packs, install **[OTG-Flow](https://github.com/Brilliafy/OTG-Flow)** in place of stock OTG and pair with **[ChunkFlow](https://github.com/Brilliafy/ChunkFlow)** for disk I/O and streaming speedups. WorldFlow is primarily server-side (clients do not need it to join dedicated servers, though installing it on clients powers singleplayer and includes the optional FancyMenu FD-leak fix).
+Install Minecraft `1.12.2` with Cleanroom `0.6.x+` (recommended) or Forge `14.23.5.2864+`, plus MixinBooter (`10.2+`, `11.8+` on plain Forge). **Install all three required jars together** (removing any stock `OpenTerrainGenerator-*.jar`):
+- `worldflow-1.0.3.jar`
+- `chunkflow-1.0.1.jar` ([ChunkFlow](https://github.com/Brilliafy/ChunkFlow))
+- `OTG-Flow-1.12.2-v9.7.1V.jar` ([OTG-Flow](https://github.com/Brilliafy/OTG-Flow))
+
+WorldFlow is primarily server-side (clients do not need it to join dedicated servers, though installing it on clients powers singleplayer and includes the optional FancyMenu FD-leak fix).
 
 ## Commands (`/worldflow`)
 
