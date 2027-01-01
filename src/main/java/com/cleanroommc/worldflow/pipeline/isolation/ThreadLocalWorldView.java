@@ -1687,21 +1687,19 @@ public class ThreadLocalWorldView {
             // Never mutate a published chunk from a worker: the server thread iterates
             // its block-state palette and tile-entity map (seen as IntIdentityHashBiMap
             // ArrayIndexOutOfBoundsException). Stage for the main-thread flush instead.
-            net.minecraft.nbt.NBTTagCompound teNbt = null;
             if (state.getBlock().hasTileEntity(state)) {
                 TileEntity stagedTe = state.getBlock().createTileEntity(world, state);
                 if (stagedTe != null) {
                     stagedTe.setWorld(world);
                     stagedTe.setPos(pos);
                     CascadeBlockBuffer.INSTANCE.stageTileEntity(world, pos, stagedTe);
-                    teNbt = stagedTe.writeToNBT(new net.minecraft.nbt.NBTTagCompound());
                 } else {
                     CascadeBlockBuffer.INSTANCE.stageTileEntity(world, pos, null);
                 }
             } else {
                 CascadeBlockBuffer.INSTANCE.stageTileEntity(world, pos, null);
             }
-            CascadeBlockBuffer.INSTANCE.stageBlock(world, pos, state, teNbt, "PublishedWorldView");
+            CascadeBlockBuffer.INSTANCE.stageBlock(world, pos, state, null, "PublishedWorldView");
             ctx.putStagedOverlay(pos.getX(), pos.getY(), pos.getZ(), state);
             return true;
         }
@@ -1733,14 +1731,12 @@ public class ThreadLocalWorldView {
         // Outside neighbourhood and not loaded: STAGE in CascadeBlockBuffer to avoid cascading generation.
         // Create the tile entity now so generators that place a chest and immediately query it
         // (Roguelike loot tables) do not receive null.
-        net.minecraft.nbt.NBTTagCompound teNbt = null;
         if (state.getBlock().hasTileEntity(state)) {
             TileEntity stagedTe = state.getBlock().createTileEntity(world, state);
             if (stagedTe != null) {
                 stagedTe.setWorld(world);
                 stagedTe.setPos(pos);
                 CascadeBlockBuffer.INSTANCE.stageTileEntity(world, pos, stagedTe);
-                teNbt = stagedTe.writeToNBT(new net.minecraft.nbt.NBTTagCompound());
             } else {
                 CascadeBlockBuffer.INSTANCE.stageTileEntity(world, pos, null);
             }
@@ -1751,7 +1747,7 @@ public class ThreadLocalWorldView {
                 world,
                 pos,
                 state,
-                teNbt,
+                null,
                 ctx.generatorName != null ? ctx.generatorName : "ParallelGenWorker"
         );
         ctx.putStagedOverlay(pos.getX(), pos.getY(), pos.getZ(), state);
@@ -1933,6 +1929,13 @@ public class ThreadLocalWorldView {
 
         ProtoChunk proto = ctx.lookup(key);
         if (proto != null) {
+            if (proto.isPublished()) {
+                TileEntity stagedInProto = CascadeBlockBuffer.INSTANCE.getStagedTileEntity(world, pos);
+                if (stagedInProto != null) {
+                    return stagedInProto;
+                }
+                return proto.getTileEntity(pos);
+            }
             TileEntity te = proto.getTileEntity(pos);
             if (te != null) {
                 return te;
@@ -1946,6 +1949,10 @@ public class ThreadLocalWorldView {
 
         Chunk loaded = PublishedChunkMirror.get(world, chunkX, chunkZ);
         if (loaded != null) {
+            TileEntity stagedInLoaded = CascadeBlockBuffer.INSTANCE.getStagedTileEntity(world, pos);
+            if (stagedInLoaded != null) {
+                return stagedInLoaded;
+            }
             java.util.concurrent.locks.ReentrantLock lock = chunkLock(loaded);
             if (lock != null) lock.lock();
             try {
@@ -2033,6 +2040,7 @@ public class ThreadLocalWorldView {
         } catch (Throwable t) {
             com.cleanroommc.worldflow.WorldFlow.LOGGER.debug("[WorldFlow] Failed to serialize staged TileEntity NBT", t);
         }
+        CascadeBlockBuffer.INSTANCE.stageTileEntity(world, pos, tileEntity);
         CascadeBlockBuffer.INSTANCE.stageBlock(
                 world,
                 pos,

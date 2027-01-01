@@ -1,5 +1,21 @@
 # WorldFlow Changelog
 
+## v1.0.5 - Empty Chest/Spawner Fix & High-Core-Count Concurrency Hardening (2027-01-01)
+
+### Fixed
+- **Empty Chests, Droppers, Attached Inventories & Default `minecraft:pig` Spawners**:
+  - `CascadeBlockBuffer`: prefer live non-invalid `TileEntity` instances over staged NBT during flush, defer `teMap.remove(posLong)` until the final staged entry per position (`lastIndexByPos`) so earlier non-TE block writes never invalidate a later chest/spawner, and create missing TEs on the main-thread `stageBlock` fast path when explicit NBT is present.
+  - `ProtoChunk`: stop snapshotting blank default TE NBT in `stageBlockWrite` (pass `explicitTeNbt` directly), and apply explicit `teNbt` in `applyBlockWrite` even when `Chunk.setBlockState` returns `null` (`oldState == state`).
+  - `ThreadLocalWorldView`: pass `null` NBT instead of blank TE snapshots in staged `setBlockState` branches, check `CascadeBlockBuffer.getStagedTileEntity` first in `getTileEntity` for published `ProtoChunk` and `PublishedChunkMirror`, and call `stageTileEntity` in the unloaded `setTileEntity` fallback.
+- **High-Core-Count (e.g. 9800X3D, 8C/16T) Deadlocks & Race Conditions**:
+  - `GenerationScheduler.drainDeferredRegionLocks`: closed the lost `drainAgain` wakeup window immediately after releasing `q.draining` without recursion (bounded retry loop).
+  - `DoomlikeBuilderMixin`: added a `ThreadLocal<HashSet<Coords>>` same-thread re-entrancy guard and bounded `existing.get(15L, TimeUnit.SECONDS)` wait to avoid indefinite stalls.
+  - `LycanitesExtendedWorldMixin`: fixed unlocked `loadedExtWorlds.get(world)` data race against non-concurrent map resize using a `volatile` `(lastWorld, lastExtWorld)` fast-path cache and synchronized map lookups/puts.
+
+### Changed
+- Synced `ModConfig.Concurrency.serializedGenerators` defaults to `"dungeonmobs."` and `"com.bobmowzie.mowziesmobs."` (matching `CompatRegistry` package rules and shipped config).
+- Bumped version from `1.0.4` to `1.0.5` (`worldflow-1.0.5.jar`) and updated companion jar references to `chunkflow-1.0.3.jar` and `OTG-Flow-1.12.2-v9.7.3V.jar`.
+
 ## v1.0.4 - Final Hiatus Release & Version Bump (2026-12-27)
 
 ### Changed

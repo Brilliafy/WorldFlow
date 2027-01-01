@@ -467,6 +467,23 @@ public class ProtoChunk {
                     te.readFromNBT(teNbt);
                 }
             }
+        } else if (teNbt != null && state.getBlock().hasTileEntity(state)) {
+            // Chunk.setBlockState returns null when oldState == state, so still apply explicit TE NBT.
+            net.minecraft.tileentity.TileEntity te = chunk.getTileEntity(pos, Chunk.EnumCreateEntityType.CHECK);
+            if (te == null) {
+                te = state.getBlock().createTileEntity(this.world, state);
+                if (te != null) {
+                    te.setWorld(this.world);
+                    te.setPos(pos);
+                    chunk.addTileEntity(pos, te);
+                }
+            }
+            if (te != null) {
+                te.readFromNBT(teNbt);
+                if (chunk instanceof IWorldFlowChunk) {
+                    ((IWorldFlowChunk) chunk).worldflow$setPacketDirty(true);
+                }
+            }
         }
         return oldState != null;
         } finally {
@@ -514,7 +531,6 @@ public class ProtoChunk {
 
     private void stageBlockWrite(BlockPos pos, IBlockState state,
                                  net.minecraft.nbt.NBTTagCompound explicitTeNbt, String reason) {
-        net.minecraft.nbt.NBTTagCompound teNbt = explicitTeNbt;
         if (state.getBlock().hasTileEntity(state)) {
             net.minecraft.tileentity.TileEntity te = state.getBlock().createTileEntity(this.world, state);
             if (te != null) {
@@ -524,14 +540,15 @@ public class ProtoChunk {
                     te.readFromNBT(explicitTeNbt);
                 }
                 CascadeBlockBuffer.INSTANCE.stageTileEntity(this.world, pos, te);
-                teNbt = te.writeToNBT(new net.minecraft.nbt.NBTTagCompound());
             } else {
                 CascadeBlockBuffer.INSTANCE.stageTileEntity(this.world, pos, null);
             }
         } else {
             CascadeBlockBuffer.INSTANCE.stageTileEntity(this.world, pos, null);
         }
-        CascadeBlockBuffer.INSTANCE.stageBlock(this.world, pos, state, teNbt, reason);
+        // Only carry explicit caller NBT in StagedBlock; never snapshot a blank default TE
+        // before the generator calls getTileEntity(pos) to set loot tables or inventory items.
+        CascadeBlockBuffer.INSTANCE.stageBlock(this.world, pos, state, explicitTeNbt, reason);
         com.cleanroommc.worldflow.pipeline.isolation.ThreadLocalWorldView.recordStagedOverlay(pos, state);
         com.cleanroommc.worldflow.debug.DtForensics.PUB_CROSS_CHUNK_WRITES.incrementAndGet();
         com.cleanroommc.worldflow.debug.DtForensics.noteStageWrite(pos, state, reason);

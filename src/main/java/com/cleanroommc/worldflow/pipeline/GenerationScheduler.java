@@ -464,13 +464,17 @@ public class GenerationScheduler {
         if (q.count.get() <= 0 && q.queue.isEmpty()) {
             return;
         }
-        if (!q.draining.compareAndSet(false, true)) {
-            q.drainAgain.set(true);
-            return;
-        }
         ArrayList<DeferredLockEntry> batch = this.deferredScratch.get();
-        try {
-            do {
+        while (true) {
+            if (!q.draining.compareAndSet(false, true)) {
+                q.drainAgain.set(true);
+                if (q.draining.get()) {
+                    return;
+                }
+                continue;
+            }
+            try {
+                do {
                 q.drainAgain.set(false);
                 int budget = q.count.get();
                 if (budget <= 0) {
@@ -583,9 +587,14 @@ public class GenerationScheduler {
                     }
                 }
             } while (q.drainAgain.get());
-        } finally {
-            batch.clear();
-            q.draining.set(false);
+            } finally {
+                batch.clear();
+                q.draining.set(false);
+            }
+            // Close lost-wakeup race: another thread may have set drainAgain just before draining=false.
+            if (!(q.drainAgain.get() && (q.count.get() > 0 || !q.queue.isEmpty()))) {
+                return;
+            }
         }
     }
 

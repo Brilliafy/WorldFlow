@@ -36,7 +36,7 @@
 
 [![Minecraft](https://img.shields.io/badge/Minecraft-1.12.2-blue.svg?style=flat-square&logo=minecraft)](https://minecraft.net/)
 [![Platform](https://img.shields.io/badge/Platform-Cleanroom%20%7C%20Forge-orange.svg?style=flat-square)](https://github.com/CleanroomMC)
-[![Version](https://img.shields.io/badge/Release-v1.0.4-brightgreen.svg?style=flat-square)](https://github.com/Brilliafy/WorldFlow/releases)
+[![Version](https://img.shields.io/badge/Release-v1.0.5-brightgreen.svg?style=flat-square)](https://github.com/Brilliafy/WorldFlow/releases)
 [![License](https://img.shields.io/badge/License-GPL--3.0-blue.svg?style=flat-square)](LICENSE)
 [![MixinBooter](https://img.shields.io/badge/Requires-MixinBooter%2010.2+-purple.svg?style=flat-square)](https://www.curseforge.com/minecraft/mc-mods/mixinbooter)
 [![ModelChecks](https://img.shields.io/badge/Formal%20Checks-79%20%2F%2079%20Pass-success.svg?style=flat-square)](#verification-and-diagnostics)
@@ -170,9 +170,9 @@ Latest scheduler upgrades also include `SpawnBurstCoordinator` (initial radial s
 ## Installation
 
 Install Minecraft `1.12.2` with Cleanroom `0.6.x+` (recommended) or Forge `14.23.5.2864+`, plus MixinBooter (`10.2+`, `11.8+` on plain Forge). **Install all three required jars together** (removing any stock `OpenTerrainGenerator-*.jar`):
-- `worldflow-1.0.4.jar`
-- `chunkflow-1.0.2.jar` ([ChunkFlow](https://github.com/Brilliafy/ChunkFlow))
-- `OTG-Flow-1.12.2-v9.7.2V.jar` ([OTG-Flow](https://github.com/Brilliafy/OTG-Flow))
+- `worldflow-1.0.5.jar`
+- `chunkflow-1.0.3.jar` ([ChunkFlow](https://github.com/Brilliafy/ChunkFlow))
+- `OTG-Flow-1.12.2-v9.7.3V.jar` ([OTG-Flow](https://github.com/Brilliafy/OTG-Flow))
 
 WorldFlow is primarily server-side (clients do not need it to join dedicated servers, though installing it on clients powers singleplayer and includes the optional FancyMenu FD-leak fix).
 
@@ -232,7 +232,7 @@ cd WorldFlow
 ./gradlew build --no-daemon
 ```
 
-Output jar: `build/libs/worldflow-1.0.4.jar`.
+Output jar: `build/libs/worldflow-1.0.5.jar`.
 
 ## License and Credits
 

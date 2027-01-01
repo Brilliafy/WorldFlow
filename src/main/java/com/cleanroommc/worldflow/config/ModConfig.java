@@ -78,12 +78,7 @@ public class ModConfig {
         @Config.Comment("List of class or package substrings to serialize through the off-tick gen-lever thread.")
         @Config.Name("Serialized Generators")
         public String[] serializedGenerators = new String[] {
-                "com.pg85.otg.",
-                "ivorius.reccomplex.",
-                "battletowers.",
                 "dungeonmobs.",
-                "greymerk.roguelike.",
-                "com.github.alexthe666.iceandfire.",
                 "com.bobmowzie.mowziesmobs."
         };
 

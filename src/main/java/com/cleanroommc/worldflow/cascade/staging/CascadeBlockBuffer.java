@@ -311,6 +311,14 @@ public class CascadeBlockBuffer {
                     if (old != null) {
                         if (teNbt != null) {
                             TileEntity te = loaded.getTileEntity(pos, Chunk.EnumCreateEntityType.CHECK);
+                            if (te == null && state.getBlock().hasTileEntity(state)) {
+                                te = state.getBlock().createTileEntity(world, state);
+                                if (te != null) {
+                                    te.setWorld(world);
+                                    te.setPos(pos);
+                                    loaded.addTileEntity(pos, te);
+                                }
+                            }
                             if (te != null) {
                                 te.readFromNBT(teNbt);
                                 te.markDirty();
@@ -480,9 +488,18 @@ public class CascadeBlockBuffer {
         boolean live = chunk.isLoaded();
         java.util.HashSet<BlockPos> removedTePositions = null;
         java.util.Set<TileEntity> pendingAddTes = null;
+        java.util.HashMap<Long, Integer> lastIndexByPos = null;
         try {
             net.minecraft.world.chunk.storage.ExtendedBlockStorage[] sections = chunk.getBlockStorageArray();
             BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
+            if (blocksToPlace.size() > 1) {
+                lastIndexByPos = new java.util.HashMap<>(blocksToPlace.size() * 2);
+                for (int bi = 0; bi < blocksToPlace.size(); bi++) {
+                    StagedBlock sb = blocksToPlace.get(bi);
+                    mpos.setPos(sb.x, sb.y, sb.z);
+                    lastIndexByPos.put(mpos.toLong(), bi);
+                }
+            }
             for (int bi = 0; bi < blocksToPlace.size(); bi++) {
                 if (deadlineNanos != Long.MAX_VALUE && (bi & 63) == 63 && System.nanoTime() >= deadlineNanos) {
                     break;
@@ -513,10 +530,14 @@ public class CascadeBlockBuffer {
                 totalBlocksFlushed.incrementAndGet();
                 touchedColumns[(lz << 4) | lx] = true;
 
+                long posLong = mpos.toLong();
+                boolean isLastForPos = lastIndexByPos == null || Integer.valueOf(bi).equals(lastIndexByPos.get(posLong));
                 TileEntity liveTe = null;
-                Map<Long, TileEntity> teMap = this.stagedTileEntities.get(dim);
-                if (teMap != null && !teMap.isEmpty()) {
-                    liveTe = teMap.remove(mpos.toLong());
+                if (isLastForPos) {
+                    Map<Long, TileEntity> teMap = this.stagedTileEntities.get(dim);
+                    if (teMap != null && !teMap.isEmpty()) {
+                        liveTe = teMap.remove(posLong);
+                    }
                 }
                 boolean stateHasTe = state.getBlock().hasTileEntity(state);
                 if (!stateHasTe) {
@@ -533,12 +554,41 @@ public class CascadeBlockBuffer {
                     if (liveTe != null) {
                         liveTe.invalidate();
                     }
-                } else if (staged.tileEntityNbt != null) {
-                    // Authoritative canonical winner NBT carried inside StagedBlock beats any
-                    // arrival-order liveTe entry in stagedTileEntities.
-                    if (liveTe != null) {
-                        liveTe.invalidate();
+                } else if (!isLastForPos) {
+                    // Defer TE attachment/invalidation until the final staged entry for this position.
+                    if (oldState != null && oldState.getBlock() != state.getBlock() && !chunk.getTileEntityMap().isEmpty()
+                            && chunk.getTileEntityMap().containsKey(mpos)) {
+                        BlockPos pos = mpos.toImmutable();
+                        chunk.removeTileEntity(pos);
+                        if (live && mainThread) {
+                            if (removedTePositions == null) removedTePositions = new java.util.HashSet<>();
+                            removedTePositions.add(pos);
+                        }
                     }
+                } else if (liveTe != null && !liveTe.isInvalid()) {
+                    // Prefer the live staged TE: generators place blocks via setBlockState and then
+                    // mutate the returned TE (setLootTable, setInventorySlotContents, setEntityId).
+                    // Replacing it with an earlier NBT snapshot wipes loot chests and resets spawners.
+                    BlockPos pos = mpos.toImmutable();
+                    TileEntity existing = chunk.getTileEntity(pos, Chunk.EnumCreateEntityType.CHECK);
+                    if (existing != null && existing != liveTe && oldState != null && oldState.getBlock() != state.getBlock()) {
+                        chunk.removeTileEntity(pos);
+                        if (live && mainThread) {
+                            if (removedTePositions == null) removedTePositions = new java.util.HashSet<>();
+                            removedTePositions.add(pos);
+                        }
+                    }
+                    liveTe.setWorld(world);
+                    liveTe.setPos(pos);
+                    chunk.addTileEntity(pos, liveTe);
+                    liveTe.markDirty();
+                    if (live && mainThread) {
+                        if (pendingAddTes == null) {
+                            pendingAddTes = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+                        }
+                        pendingAddTes.add(liveTe);
+                    }
+                } else if (staged.tileEntityNbt != null) {
                     BlockPos pos = mpos.toImmutable();
                     TileEntity te = chunk.getTileEntity(pos, Chunk.EnumCreateEntityType.CHECK);
                     if (te != null && oldState != null && oldState.getBlock() != state.getBlock()) {
@@ -566,18 +616,6 @@ public class CascadeBlockBuffer {
                             pendingAddTes = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
                         }
                         pendingAddTes.add(te);
-                    }
-                } else if (liveTe != null) {
-                    BlockPos pos = mpos.toImmutable();
-                    liveTe.setWorld(world);
-                    liveTe.setPos(pos);
-                    chunk.addTileEntity(pos, liveTe);
-                    liveTe.markDirty();
-                    if (live && mainThread) {
-                        if (pendingAddTes == null) {
-                            pendingAddTes = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
-                        }
-                        pendingAddTes.add(liveTe);
                     }
                 } else {
                     BlockPos pos = mpos.toImmutable();

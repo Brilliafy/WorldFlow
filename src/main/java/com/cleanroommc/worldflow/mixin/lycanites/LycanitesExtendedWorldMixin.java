@@ -167,22 +167,32 @@ public abstract class LycanitesExtendedWorldMixin extends WorldSavedData {
         }
     }
 
+    @Unique
+    private static volatile World worldflow$lastWorld;
+    @Unique
+    private static volatile ExtendedWorld worldflow$lastExtWorld;
+
     /**
      * @author WorldFlow
-     * @reason Lock-free hot-path lookup; synchronize only one-time WorldSavedData initialization.
+     * @reason Lock-free hot-path lookup without racing non-concurrent map resize;
+     *         synchronize map lookup and one-time WorldSavedData initialization.
      */
     @Overwrite(remap = false)
     public static ExtendedWorld getForWorld(World world) {
         if (world == null) {
             return null;
         }
-        ExtendedWorld cached = loadedExtWorlds.get(world);
-        if (cached != null) {
-            return cached;
+        if (world == worldflow$lastWorld) {
+            ExtendedWorld fast = worldflow$lastExtWorld;
+            if (fast != null) {
+                return fast;
+            }
         }
         synchronized (loadedExtWorlds) {
-            cached = loadedExtWorlds.get(world);
+            ExtendedWorld cached = loadedExtWorlds.get(world);
             if (cached != null) {
+                worldflow$lastExtWorld = cached;
+                worldflow$lastWorld = world;
                 return cached;
             }
             WorldSavedData data = world.getPerWorldStorage().getOrLoadData(ExtendedWorld.class, EXT_PROP_NAME);
@@ -195,6 +205,8 @@ public abstract class LycanitesExtendedWorldMixin extends WorldSavedData {
                 world.getPerWorldStorage().setData(EXT_PROP_NAME, cached);
             }
             loadedExtWorlds.put(world, cached);
+            worldflow$lastExtWorld = cached;
+            worldflow$lastWorld = world;
             return cached;
         }
     }

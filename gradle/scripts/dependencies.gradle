@@ -35,7 +35,7 @@ dependencies {
     runtimeOnly 'com.cleanroommc:osxnarratorblocker:1.0'
 
     // OTG-Flow: compile-time only, matches runtime jar (stock OTG 9.7 is unsupported).
-    compileOnly files('../OpenTerrainGenerator/build/libs/OTG-Flow-1.12.2-v9.7.2V.jar')
+    compileOnly files('../OpenTerrainGenerator/build/libs/OTG-Flow-1.12.2-v9.7.3V.jar')
     compileOnly files('libs/RecurrentComplex-1.4.8.6.jar')
     compileOnly files('libs/RLTweaker-1.12.2-0.7.5.jar')
     compileOnly files('libs/fermiumasm-5.31.jar')
